@@ -1,0 +1,59 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+# The build only needs to read the code.
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # Also verifies the Gradle wrapper checksum against the official Gradle releases.
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Load release signing key (from repository secrets)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KICKOFF_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "KICKOFF_KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+            echo "Signing with your release key."
+          else
+            echo "::warning::No release key configured. The APK is signed with a temporary key; see SECURITY.md to add your own."
+          fi
+
+      - name: Build APK
+        env:
+          KICKOFF_KEYSTORE_PASSWORD: ${{ secrets.KICKOFF_KEYSTORE_PASSWORD }}
+          KICKOFF_KEY_ALIAS: ${{ secrets.KICKOFF_KEY_ALIAS }}
+          KICKOFF_KEY_PASSWORD: ${{ secrets.KICKOFF_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+          mkdir -p out
+          cp app/build/outputs/apk/release/*.apk out/KickOff-Manager.apk
+          sha256sum out/KickOff-Manager.apk | tee out/KickOff-Manager.apk.sha256
+
+      - name: Remove signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KickOff-Manager-APK
+          path: out/
+          retention-days: 7
