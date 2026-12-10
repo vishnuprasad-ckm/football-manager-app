@@ -1,9 +1,9 @@
 {
   "firebase": {
-    "apiKey": "PASTE_API_KEY",
-    "authDomain": "PASTE_PROJECT_ID.firebaseapp.com",
-    "projectId": "PASTE_PROJECT_ID",
-    "appId": "PASTE_APP_ID"
+    "apiKey": "AIzaSyDuaI74OAE_9HRdwiweMu1ZYg3HdHXejKE",
+    "authDomain": "kickoffmanager-c59ae.firebaseapp.com",
+    "projectId": "kickoffmanager-c59ae",
+    "appId": "1:619910613311:web:291caf17f4f341c0762b8a"
   },
-  "apiUrl": "https://PASTE_WORKER_NAME.PASTE_SUBDOMAIN.workers.dev"
+  "apiUrl": "https://kickoff-api.vishnuprasad-m.workers.dev"
 }
