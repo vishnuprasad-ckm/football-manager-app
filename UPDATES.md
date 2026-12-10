@@ -4,9 +4,9 @@ Once this is set up, every time you push a change to the **release/main** branch
 1. GitHub builds the APK, signed with **your** permanent key, with the next version number (e.g. `2.0.15`).
 2. The build **publishes** it to your Cloudflare Worker.
 3. Members see **"Update available"** in the app, or use **tap your initials › Check for updates**.
-4. They tap **Update**. The app downloads it, checks its fingerprint, and Android asks them to confirm. They stay signed in.
+4. They tap **Update › Download update**. The app gets a private download link that works for 10 minutes and opens it in the browser. When the download finishes, they tap **Open › Update**. They stay signed in.
 
-Android only accepts an update signed with the same key as the installed app, so nobody can push a fake "update". Only signed-in, active members can download it.
+KickOff itself has no permission to install apps, so Play Protect has nothing to flag. Android only accepts an update signed with the same key as the installed app, so nobody can push a fake "update". Only signed-in, active members can get a download link.
 
 ---
 
@@ -44,7 +44,7 @@ Go to **Actions › Build APK › Run workflow** on **release/main**. In the fin
 ### 5. One last reinstall for everyone
 The copies on phones today were signed with temporary keys, so this one time:
 1. Everyone uninstalls KickOff, installs this new APK, and signs in. Nothing is lost, because all data is in the cloud.
-2. The first time someone taps **Update** later, Android asks them to **allow KickOff to install apps**. They turn it on once.
+2. Updates are downloaded by the browser (usually Chrome). If Android asks to **allow Chrome to install apps**, they turn it on once. Most people already did this when they first installed KickOff.
 
 From then on, updates arrive through the app.
 
@@ -57,5 +57,7 @@ From then on, updates arrive through the app.
 | Build log: "Publishing failed (HTTP 401)" | The GitHub and Cloudflare `RELEASE_UPLOAD_KEY` values differ. |
 | Build log: "Publishing failed (HTTP 503)" | `RELEASE_UPLOAD_KEY` (Cloudflare) or the `APP_RELEASES` binding is missing (steps 1 and 3.4). |
 | Build log: "…is not the release branch" | Only `release/main` publishes. Other branches just build. To change it, add a repository **variable** `RELEASE_BRANCH`. |
-| App: "signed with an older key" | That phone still has a pre-key copy. Uninstall once, install the latest APK and sign in. |
+| Android: "App not installed" or "package conflicts" | That phone still has a copy signed with an older key. Uninstall once, install the latest APK and sign in. |
 | App: "You have the latest version" right after a build | Check the build's Publish step, then try **Check for updates** again. |
+| Browser: "This download link has expired" | Links last 10 minutes. Tap **Download update** in the app again. |
+| Browser warns "File might be harmful" | That's the browser's standard warning for any APK. Tap **Download anyway**. |

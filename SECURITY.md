@@ -33,7 +33,7 @@ Admins **can't** make anyone an admin, change or remove other admins, reset an a
 | The service-account key | Kept only as an encrypted Cloudflare secret, with just two roles: *Firebase Authentication Admin* and *Cloud Datastore User*. It's never in the app or on GitHub. |
 | First-time setup being abused | Needs your `SETUP_KEY` (24+ characters, compared in constant time) and only works while no super admin exists. Remove the key afterwards. |
 | Mistakes or misuse by admins | Every login, password reset, role change and league deletion is recorded in an `audit` log only the super admin can read (Firebase console › Firestore › `audit`). |
-| Fake or tampered updates | Only your GitHub build can publish (it needs `RELEASE_UPLOAD_KEY`). Older versions can't be pushed. Only signed-in, active members can download. The app checks the file's SHA-256 fingerprint, package name and version, and Android refuses any update not signed with your key. Every update still needs the member's confirmation. |
+| Fake or tampered updates | Only your GitHub build can publish (it needs `RELEASE_UPLOAD_KEY`), and older versions can't be pushed. Only signed-in, active members get a download link, which is signed, tied to one version and expires after 10 minutes. KickOff has **no permission to install apps**: the browser downloads the file, and Android's installer asks the member to confirm. Android refuses any update not signed with your key. |
 | Screenshots and recent-apps previews | **Screen privacy** (on by default) blocks them. |
 | Keyboard learning names and numbers | The keyboard is asked not to learn what you type. Autofill is off. |
 

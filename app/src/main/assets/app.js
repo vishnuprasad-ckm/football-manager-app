@@ -243,7 +243,7 @@ function signOutNow(){
 /* ---------- in-app updates ---------- */
 var updateInfo=null, updateCheckedAt=0;
 function installedVersionCode(){ try{ return (NATIVE && AndroidBridge.getAppVersionCode) ? (Number(AndroidBridge.getAppVersionCode())||0) : 0; }catch(e){ return 0; } }
-function canSelfUpdate(){ return NATIVE && typeof AndroidBridge.installUpdate==='function'; }
+function canSelfUpdate(){ return NATIVE && typeof AndroidBridge.openUpdateLink==='function'; }
 function mb(n){ return (Math.max(0,Number(n)||0)/1048576).toFixed(1)+' MB'; }
 function checkForUpdate(manual){
   if(!canSelfUpdate() || !Cloud){ if(manual) toast('Install updates from the APK file your admin shares'); return Promise.resolve(null); }
@@ -262,39 +262,24 @@ function updateBanner(){
 }
 function installUpdateSheet(){
   var info=updateInfo; if(!info) return;
-  openSheet('<h3>Update to '+esc(info.versionName)+'?</h3><p class="muted">KickOff downloads the update ('+mb(info.size)+'), checks it, then Android asks you to confirm. You stay signed in.</p>'+
-    '<div class="progress hidden" id="upProg" style="margin-bottom:10px"><i style="width:0%"></i></div><div class="muted small" id="upMsg" style="margin-bottom:10px"></div>'+
-    '<div class="btns"><button class="btn primary grow" id="upGo">Download &amp; update</button><button class="btn" id="upNo">Later</button></div>',function(el){
+  openSheet('<h3>Update to '+esc(info.versionName)+'</h3><p class="muted">Your browser downloads the update ('+mb(info.size)+'). Then:</p>'+
+    '<div class="card"><div class="kv"><b style="width:22px">1</b><span class="grow">If the browser asks whether to keep the file, tap <b>Download anyway</b>.</span></div>'+
+    '<div class="kv"><b style="width:22px">2</b><span class="grow">When it finishes, tap <b>Open</b> (or the download notification).</span></div>'+
+    '<div class="kv" style="border:0"><b style="width:22px">3</b><span class="grow">Tap <b>Update</b>. KickOff restarts on the new version and you stay signed in.</span></div></div>'+
+    '<p class="muted small">If Android says the app isn’t installed or the package conflicts, this phone has an older copy signed with a different key: uninstall KickOff once, install this file, and sign in.</p>'+
+    '<div class="btns"><button class="btn primary grow" id="upGo">Download update</button><button class="btn" id="upNo">Later</button></div>',function(el){
     el.querySelector('#upNo').onclick=closeSheet;
     el.querySelector('#upGo').onclick=function(){
-      var btn=this; busy(btn,'Preparing…');
-      Cloud.idToken().then(function(tok){
-        var r=''; try{ r=AndroidBridge.installUpdate(tok, info.sha256, String(info.versionCode)); }catch(e){ r='failed'; }
-        if(r==='started'){ btn.textContent='Downloading…'; el.querySelector('#upProg').classList.remove('hidden'); return; }
+      var btn=this; busy(btn,'Getting link…');
+      Cloud.api('app.downloadLink',{}).then(function(r){
+        var ok=false; try{ ok=AndroidBridge.openUpdateLink(String(r && r.url || '')); }catch(e){}
         unbusy(btn);
-        if(r==='needs_permission'){ el.querySelector('#upMsg').innerHTML='Allow KickOff to install updates: turn on <b>Allow from this source</b>, come back, then tap <b>Download &amp; update</b> again.'; return; }
-        if(r==='not_newer'){ updateInfo=null; closeSheet(); toast('You already have this version'); return; }
-        toast(r==='busy'?'An update is already downloading':'Could not start the update');
-      },function(){ unbusy(btn); toast('Sign in again, then try the update'); });
+        if(ok){ btn.textContent='Download again'; toast('Downloading in your browser…'); }
+        else toast('Could not open the download. Try again.');
+      },function(e){ unbusy(btn); toast(apiError(e)); });
     };
   });
 }
-window.onUpdateProgress=function(pct){ var p=document.querySelector('#upProg i'); if(p) p.style.width=Math.max(0,Math.min(100,pct|0))+'%'; var m=$('#upMsg'); if(m) m.textContent='Downloading… '+Math.max(0,Math.min(100,pct|0))+'%'; };
-window.onUpdateResult=function(code){
-  var msgs={
-    installer:'Downloaded and checked. Confirm the update on Android’s screen.',
-    installed:'Updated!', cancelled:'Update cancelled. You can try again any time.',
-    conflict:'This phone has a copy of KickOff signed with an older key. Uninstall it once, install the latest APK from your admin, and sign in. Future updates will then work from here.',
-    storage:'Not enough storage space for the update.', hash_mismatch:'The download was damaged. Try again.', bad_apk:'The update file was not valid. Ask the super admin to publish it again.',
-    not_newer:'You already have this version.', unauthorized:'Sign in again, then try the update.', unavailable:'The update is not available right now. Try again later.',
-    network:'Download failed. Check your internet connection and try again.', failed:'The update failed. Try again.'
-  };
-  var m=msgs[code]||msgs.failed;
-  if(code!=='installer'){ var b=$('#upGo'); if(b) unbusy(b); }
-  if(code==='installer'){ var g=$('#upGo'); if(g) g.textContent='Waiting for you to confirm…'; }
-  var el=$('#upMsg'); if(el) el.textContent=m; else toast(m);
-  if(code==='conflict' || code==='bad_apk') toast(m);
-};
 
 /* ---------- full-screen states (login, password change, league list) ---------- */
 function renderTopActions(){
