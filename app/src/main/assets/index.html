@@ -2,12 +2,12 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; font-src 'none'; media-src 'none'; frame-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src data: blob:; connect-src 'self' https:; font-src 'none'; media-src 'none'; frame-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1">
 <meta name="theme-color" content="#0b2e22">
 <title>KickOff Manager</title>
-<meta name="claude:search" content="A mobile football league manager app on a dark pitch-green theme. Add teams and members, generate a round-robin match schedule automatically, record scores and goal scorers, and follow the league table and top scorers. Similar to a fixtures and standings tracker for local or Sunday leagues.">
+<meta name="claude:search" content="A mobile football league manager app on a dark pitch-green theme with logins, multiple leagues and admin roles. Admins manage teams, players, generated round-robin fixtures and results; members follow schedules, the league table and top scorers. Similar to a fixtures and standings tracker for local or Sunday leagues.">
 
 <style>
 :root{
@@ -119,12 +119,24 @@ select.in{appearance:none;background-image:linear-gradient(45deg,transparent 50%
 .rec span b{display:block;font-size:18px}
 a.tel{color:var(--accent);text-decoration:none}
 .hidden{display:none!important}
+body.auth nav.tabs, body.auth #fab{display:none!important}
+body.auth{padding-bottom:24px}
+#title.switch{cursor:pointer}
+#title.switch::after{content:" ▾";font-size:14px;color:var(--muted)}
+.acct{width:36px;height:36px;border-radius:50%;border:2px solid var(--line);background:var(--card2);font-weight:800;font-size:13px;cursor:pointer}
+.authbox{max-width:420px;margin:28px auto 0;text-align:center}
+.authbox form{text-align:left;margin-top:16px}
+.authbox .logo{font-size:46px;margin-bottom:4px}
+.authh{font-size:22px;margin:0 0 6px;text-transform:none;letter-spacing:normal;color:var(--text);font-weight:700}
+.spinner{width:34px;height:34px;border:3px solid var(--line);border-top-color:var(--accent);border-radius:50%;margin:30px auto 12px;animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){.spinner{animation:none}}
 </style>
 </head>
 <body>
 <header class="top"><div class="wrap">
   <button class="back" id="backBtn" aria-label="Back">&#8592;</button>
-  <h1 id="title">KickOff Manager</h1>
+  <h1 id="title" data-act="switchLeague">KickOff Manager</h1>
   <div id="topActions"></div>
 </div></header>
 <main class="wrap" id="main"></main>
@@ -137,6 +149,6 @@ a.tel{color:var(--accent);text-decoration:none}
   <button data-tab="more"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 3l3 4.5-1.2 5h-3.6L9 7.5zM9 7.5L3.5 9M15 7.5l5.5 1.5M10.2 12.5L7 17.5M13.8 12.5L17 17.5"/></svg>Stats</button>
 </div></nav>
 
-<script src="app.js"></script>
+<script src="firebase-sdk.js"></script><script src="app.js"></script>
 </body>
 </html>

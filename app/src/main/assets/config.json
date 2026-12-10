@@ -1,0 +1,9 @@
+{
+  "firebase": {
+    "apiKey": "AIzaSyDuaI74OAE_9HRdwiweMu1ZYg3HdHXejKE",
+    "authDomain": "kickoffmanager-c59ae.firebaseapp.com",
+    "projectId": "kickoffmanager-c59ae",
+    "appId": "1:619910613311:web:291caf17f4f341c0762b8a"
+  },
+  "apiUrl": "https://kickoff-api.vishnuprasad-m.workers.dev"
+}

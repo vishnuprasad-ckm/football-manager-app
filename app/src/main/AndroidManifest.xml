@@ -1,7 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Intentionally NO permissions: no internet, contacts, storage, location, camera or phone access. -->
+    <!-- Internet: used to reach Firebase (login + league database) and your own account Worker over HTTPS.
+         No contacts, storage, location, camera, microphone or phone access. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- In-app updates: lets KickOff hand a newer, same-signed version of itself to Android's installer.
+         Android still asks the person to confirm every update. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <application
         android:allowBackup="false"

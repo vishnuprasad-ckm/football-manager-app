@@ -47,6 +47,32 @@ jobs:
           mkdir -p out
           cp app/build/outputs/apk/release/*.apk out/KickOff-Manager.apk
           sha256sum out/KickOff-Manager.apk | tee out/KickOff-Manager.apk.sha256
+          echo "Signing certificate (must stay the same for every release):"
+          "$ANDROID_HOME"/build-tools/$(ls "$ANDROID_HOME"/build-tools | sort -V | tail -1)/apksigner verify --print-certs out/KickOff-Manager.apk | grep -i "SHA-256" || true
+
+      # In-app updates: signed builds on the release branch are published to your Worker,
+      # and members get "Update available" in the app. Needs the RELEASE_UPLOAD_KEY secret.
+      - name: Publish this version for in-app updates
+        if: env.KICKOFF_KEYSTORE_FILE != ''
+        env:
+          RELEASE_UPLOAD_KEY: ${{ secrets.RELEASE_UPLOAD_KEY }}
+          RELEASE_BRANCH: ${{ vars.RELEASE_BRANCH || 'release/main' }}
+        run: |
+          if [ -z "$RELEASE_UPLOAD_KEY" ]; then echo "::notice::RELEASE_UPLOAD_KEY is not set, so this version was not published for in-app updates."; exit 0; fi
+          if [ "$GITHUB_REF_NAME" != "$RELEASE_BRANCH" ]; then echo "::notice::Branch $GITHUB_REF_NAME is not the release branch ($RELEASE_BRANCH), so this version was not published."; exit 0; fi
+          API=$(jq -r '.apiUrl' app/src/main/assets/config.json | sed 's#/*$##')
+          case "$API" in https://*) ;; *) echo "::error::apiUrl in app/src/main/assets/config.json must start with https://"; exit 1 ;; esac
+          VERSION_CODE=$((100 + GITHUB_RUN_NUMBER))      # same formula as app/build.gradle
+          VERSION_NAME="2.0.$GITHUB_RUN_NUMBER"
+          STATUS=$(curl -sS -o publish.json -w '%{http_code}' -X PUT "$API/v1/app/upload" \
+            -H "Authorization: Bearer $RELEASE_UPLOAD_KEY" \
+            -H "X-Version-Code: $VERSION_CODE" -H "X-Version-Name: $VERSION_NAME" \
+            -H "Content-Type: application/vnd.android.package-archive" \
+            --data-binary @out/KickOff-Manager.apk)
+          cat publish.json; echo
+          if [ "$STATUS" = "200" ]; then echo "Published $VERSION_NAME. Members will see 'Update available' in the app."
+          elif [ "$STATUS" = "409" ]; then echo "::notice::$VERSION_NAME (or newer) is already published, so nothing changed."
+          else echo "::error::Publishing failed (HTTP $STATUS). Check RELEASE_UPLOAD_KEY in GitHub and Cloudflare, and the APP_RELEASES binding."; exit 1; fi
 
       - name: Remove signing key
         if: always()

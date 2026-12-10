@@ -1,52 +1,53 @@
-# KickOff Manager – Security & Privacy
+# KickOff Manager 2.0 – Security & Privacy
 
-KickOff Manager stores names, shirt numbers and phone numbers of real people. This page explains how that data is protected, what you need to do yourself, and what no app can protect against.
+League data now lives in your own Firebase project and is shared between people. This page explains who can see and change what, how that is enforced, and what you are responsible for.
 
-## Summary
+## The main rule: permissions are enforced on the server
+The app hides buttons people may not use, but that's only for convenience. Real enforcement happens in two places the app can't bypass:
 
+1. **Firestore security rules** (`firebase/firestore.rules`). Firebase checks every read and write against them.
+2. **The account Worker** (`cloudflare/api-worker.js`). It's the only thing that can create logins, reset passwords, disable accounts, or change who belongs to or administers a league. It verifies each caller's Firebase login token and checks their role first.
+
+So even a modified copy of the app couldn't let a member change results, see phone numbers or make themselves an admin.
+
+| Who | Can read | Can change |
+|---|---|---|
+| Super admin | Everything | Everything, including creating and deleting leagues, making admins, disabling logins |
+| League admin | Their leagues, including phone numbers | Their league's teams, players, fixtures, results and settings; member logins and member password resets for their league |
+| Member | Their leagues (no phone numbers) | Only their own password |
+| Anyone else | Nothing | Nothing |
+
+Admins **can't** make anyone an admin, change or remove other admins, reset an admin's password, or touch leagues they don't manage. These rules are covered by automated tests.
+
+## Protections in detail
 | Risk | Protection |
 |---|---|
-| Data sent to a server, ads or trackers | The app requests **no permissions at all**, not even internet. It has no accounts, analytics, ads or third-party libraries. |
-| Another app reading the data | Data sits in the app's private storage and is **encrypted with AES-256-GCM**. The key is created inside the **Android Keystore** and cannot be exported. |
-| Copies leaking through Google backup or phone-to-phone transfer | Android backup is **off** (`allowBackup="false"`), and `data_extraction_rules.xml` excludes everything from cloud backup and device transfer. |
-| Someone picking up your unlocked phone | **App lock** (Stats › Privacy & security) asks for the phone's own fingerprint, face or PIN on opening, and again after 30 seconds in the background. |
-| Screenshots, screen recording, recent-apps preview | **Screen privacy** (on by default) blocks screenshots and hides the app's content in recent apps. |
-| Keyboard learning names and numbers | The keyboard is told not to learn from what you type (`IME_FLAG_NO_PERSONALIZED_LEARNING`). Autofill is turned off for the app. |
-| Backup files shared on WhatsApp or Drive | Backups are **encrypted with your password** (AES-256-GCM, key derived with PBKDF2-SHA256 at 310,000 iterations). A wrong password or a tampered file is rejected. |
-| Malicious or corrupted backup file | Every imported value is checked: its type, length, format, allowed values and links between records. Anything invalid is dropped or corrected before use. Files over 10 MB are refused. |
-| Code injection (XSS) through names or files | Everything shown on screen is escaped. A strict **Content-Security-Policy** also blocks any script that is not the app's own, plus inline code, frames, plugins and network requests. |
-| WebView abuse | The UI loads from a private virtual address (`https://appassets.androidplatform.net`). Every other address is refused, and file, content, geolocation, pop-up and debugging access are all off. The JavaScript bridge only offers a few narrow, size-limited functions. |
-| Task hijacking (fake screen placed over the app) | `taskAffinity=""` on the activity. |
-| Phone numbers leaking when sharing | Shared schedules, tables and match details **never include phone numbers**. Tapping a number opens the dialer, and nothing is called automatically. |
-| Fake or tampered APK | Sign the APK with **your own key** (see below). Android then refuses any update that isn't signed by you. The build also prints the APK's SHA-256 fingerprint. |
+| Someone guessing passwords | Firebase limits repeated failed sign-ins. Temporary passwords are random (about 59 bits) and must be replaced at first sign-in. Your own passwords need 8+ characters with letters and numbers; the super admin's need 10+. |
+| Stolen or lost phone | Turn on **App lock** (fingerprint, face or PIN). An admin can **reset the password**, which signs the person out everywhere, or the super admin can **disable** the login. |
+| Self-registration through the Firebase API | Accounts without a profile, which only the Worker creates, can't read or write anything. Optionally switch off sign-up in Firebase (see SETUP.md). |
+| Phone numbers leaking | Stored in a separate admin-only document (`leagues/{id}/private/contacts`) and never in the league data members download. Never included in shared text. |
+| Data sent elsewhere | The app's screens may only contact Firebase (login + database) and your Worker. Every other address is blocked both by the Android code and by the page's Content-Security-Policy. No ads, analytics or trackers. The Firebase SDK is bundled inside the app, not loaded from the internet. |
+| Data in transit | HTTPS only. Certificate errors are refused, and cleartext traffic is disabled. |
+| Data cached on the phone | Firebase keeps an offline copy in the app's private storage, which other apps can't read. **Signing out deletes this copy.** Android cloud backup and phone-to-phone transfer are disabled for the app. |
+| Code injection (XSS) through names or imported files | All text is escaped before display. Imported backups are fully validated, and the page blocks inline or foreign scripts. |
+| The service-account key | Kept only as an encrypted Cloudflare secret, with just two roles: *Firebase Authentication Admin* and *Cloud Datastore User*. It's never in the app or on GitHub. |
+| First-time setup being abused | Needs your `SETUP_KEY` (24+ characters, compared in constant time) and only works while no super admin exists. Remove the key afterwards. |
+| Mistakes or misuse by admins | Every login, password reset, role change and league deletion is recorded in an `audit` log only the super admin can read (Firebase console › Firestore › `audit`). |
+| Fake or tampered updates | Only your GitHub build can publish (it needs `RELEASE_UPLOAD_KEY`). Older versions can't be pushed. Only signed-in, active members can download. The app checks the file's SHA-256 fingerprint, package name and version, and Android refuses any update not signed with your key. Every update still needs the member's confirmation. |
+| Screenshots and recent-apps previews | **Screen privacy** (on by default) blocks them. |
+| Keyboard learning names and numbers | The keyboard is asked not to learn what you type. Autofill is off. |
 
-## What you should do
-
-1. **Sign releases with your own key.** Do this once, before sharing the app with others.
-   - On a computer with Java or Android Studio installed, create a key (keep the file and passwords somewhere safe; you need them for every future update):
-     ```
-     keytool -genkeypair -v -keystore kickoff-release.jks -alias kickoff -keyalg RSA -keysize 4096 -validity 10000
-     ```
-   - Convert the key file to text:
-     - macOS/Linux: `base64 -i kickoff-release.jks | tr -d '\n' > key.txt`
-     - Windows PowerShell: `[Convert]::ToBase64String([IO.File]::ReadAllBytes("kickoff-release.jks")) > key.txt`
-   - In your GitHub repository, go to **Settings › Secrets and variables › Actions** and add 4 secrets:
-     `KICKOFF_KEYSTORE_BASE64` (the contents of key.txt), `KICKOFF_KEYSTORE_PASSWORD`, `KICKOFF_KEY_ALIAS` (`kickoff`), `KICKOFF_KEY_PASSWORD`.
-   - Delete `key.txt` afterwards. **Never commit the .jks file to the repository.**
-
-   Without these secrets the workflow still builds, but it signs with a temporary key and shows a warning. That APK is fine for testing, but each new build would need the old app uninstalled first, which deletes its data.
-2. **Keep the GitHub repository private** if you change the code. This is good practice, although the project contains no secrets.
-3. **Only install APKs you built yourself**, and share them only with people you trust. Check the SHA-256 fingerprint shown in the build log if you pass the file around.
-4. **Turn on App lock** if other people use your phone, and keep a screen lock on the phone.
-5. **Use a strong backup password** (a short sentence works well). It cannot be recovered if you forget it.
+## What you need to do
+1. **Keep the service-account JSON and `SETUP_KEY` secret.** Never commit them to GitHub, and delete the JSON file after pasting it into Cloudflare.
+2. **Delete `SETUP_KEY`** from Cloudflare after creating the super admin.
+3. **Send temporary passwords privately**, directly to the person. They stop working once changed.
+4. **Turn on App lock** and keep a screen lock on your phone. Ask your admins to do the same.
+5. **Remove people** who leave the league, and **disable** logins that are no longer needed.
+6. **Make a backup** now and then (Stats & access › Back up this league).
+7. **Sign releases with your own key** (see [UPDATES.md](UPDATES.md)). Android then refuses any "update" signed by someone else, so nobody can pass off a fake version as yours. Keep the key file and its passwords private and backed up. Never commit the `.jks` file; `.gitignore` already blocks it.
 
 ## Limits no app can fix
-
-- A phone that is **rooted, infected with malware, or unlocked and in someone else's hands** can expose anything shown on its screen.
-- Text you **share** (to WhatsApp, SMS and so on) is then controlled by that app and the people you send it to.
-- If you uninstall the app or clear its data, the encryption key is deleted with it. Restore from an encrypted backup to recover.
-- If you turn Screen privacy off, screenshots work again and can be shared anywhere.
-
-## Reporting a problem
-
-If you find a security issue in your copy of the app, fix it in `app/src/main/assets/app.js` (the UI and data logic) or `MainActivity.java` (the Android host), then rebuild.
+- Anyone you add to a league can see that league's data and could screenshot it if you switch Screen privacy off. Only add people you trust with it.
+- A phone that is rooted, infected with malware, or unlocked in someone else's hands can expose what's on its screen.
+- Text you **share** to WhatsApp or SMS is then controlled by that app and its recipients.
+- Whoever controls your Google (Firebase) and Cloudflare accounts controls the data. Protect both with strong passwords and 2-step verification.
