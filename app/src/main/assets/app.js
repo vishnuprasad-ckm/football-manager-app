@@ -82,6 +82,7 @@ var unsubLeague=null, unsubContacts=null, unsubProfile=null, pendingRender=false
 var USERNAME_RE=/^[a-z0-9][a-z0-9._]{2,19}$/;
 var LAST_LEAGUE_KEY='kickoff-last-league';
 
+function appVersion(){ try{ if(NATIVE && AndroidBridge.getAppVersion){ var v=String(AndroidBridge.getAppVersion()||''); if(/^[0-9][0-9A-Za-z.\- ]{0,30}$/.test(v)) return v; } }catch(e){} return '2.0'; }
 function isSuper(){ return !!(session.profile && session.profile.role==='superadmin' && !session.profile.disabled); }
 function myLeagueRole(){ var m=session.doc&&session.doc.members&&session.user&&session.doc.members[session.user.uid]; return m?m.role:null; }
 function canEdit(){ return isSuper() || myLeagueRole()==='admin'; }
@@ -176,7 +177,7 @@ function applyRemote(){
     imp.league.name=S.league.name; imp.league.season=S.league.season;
     S=imp; save(); toast('Backup imported: '+S.teams.length+' teams, '+S.members.length+' players');
   }
-  if(session.state!=='ready'){ session.state='ready'; }
+  if(session.state!=='ready'){ session.state='ready'; if(Date.now()-updateCheckedAt>6*3600*1000) setTimeout(function(){ checkForUpdate(false); },1500); }
   if(view==='team' && !team(param)) { view='teams'; navStack=[]; }
   if(view==='member' && !member(param)) { view='more'; navStack=[]; }
   if(sheets.length) pendingRender=true; else render();
@@ -238,6 +239,62 @@ function signOutNow(){
   try{ localStorage.removeItem(LAST_LEAGUE_KEY); }catch(e){}
   Promise.resolve(Cloud && Cloud.signOut()).catch(function(){});
 }
+
+/* ---------- in-app updates ---------- */
+var updateInfo=null, updateCheckedAt=0;
+function installedVersionCode(){ try{ return (NATIVE && AndroidBridge.getAppVersionCode) ? (Number(AndroidBridge.getAppVersionCode())||0) : 0; }catch(e){ return 0; } }
+function canSelfUpdate(){ return NATIVE && typeof AndroidBridge.installUpdate==='function'; }
+function mb(n){ return (Math.max(0,Number(n)||0)/1048576).toFixed(1)+' MB'; }
+function checkForUpdate(manual){
+  if(!canSelfUpdate() || !Cloud){ if(manual) toast('Install updates from the APK file your admin shares'); return Promise.resolve(null); }
+  updateCheckedAt=Date.now();
+  return Cloud.api('app.latest',{}).then(function(r){
+    var ok = r && !r.none && Number.isInteger(r.versionCode) && /^[0-9a-f]{64}$/.test(r.sha256||'') && r.versionCode > installedVersionCode();
+    updateInfo = ok ? {versionCode:r.versionCode, versionName:cleanStr(r.versionName,40), size:r.size, sha256:r.sha256} : null;
+    if(manual) toast(updateInfo ? 'Version '+updateInfo.versionName+' is available' : 'You have the latest version ('+appVersion()+')');
+    if(session.state==='ready'){ if(sheets.length) pendingRender=true; else render(); }
+    return updateInfo;
+  },function(e){ if(manual) toast(apiError(e)); return null; });
+}
+function updateBanner(){
+  if(!updateInfo) return '';
+  return '<div class="card row" style="border:1px solid var(--accent)"><span style="font-size:22px">⬆️</span><div class="grow"><b>Update available</b><div class="muted small">Version '+esc(updateInfo.versionName)+' · '+mb(updateInfo.size)+'</div></div><button class="btn primary sm" data-act="installUpdate">Update</button></div>';
+}
+function installUpdateSheet(){
+  var info=updateInfo; if(!info) return;
+  openSheet('<h3>Update to '+esc(info.versionName)+'?</h3><p class="muted">KickOff downloads the update ('+mb(info.size)+'), checks it, then Android asks you to confirm. You stay signed in.</p>'+
+    '<div class="progress hidden" id="upProg" style="margin-bottom:10px"><i style="width:0%"></i></div><div class="muted small" id="upMsg" style="margin-bottom:10px"></div>'+
+    '<div class="btns"><button class="btn primary grow" id="upGo">Download &amp; update</button><button class="btn" id="upNo">Later</button></div>',function(el){
+    el.querySelector('#upNo').onclick=closeSheet;
+    el.querySelector('#upGo').onclick=function(){
+      var btn=this; busy(btn,'Preparing…');
+      Cloud.idToken().then(function(tok){
+        var r=''; try{ r=AndroidBridge.installUpdate(tok, info.sha256, String(info.versionCode)); }catch(e){ r='failed'; }
+        if(r==='started'){ btn.textContent='Downloading…'; el.querySelector('#upProg').classList.remove('hidden'); return; }
+        unbusy(btn);
+        if(r==='needs_permission'){ el.querySelector('#upMsg').innerHTML='Allow KickOff to install updates: turn on <b>Allow from this source</b>, come back, then tap <b>Download &amp; update</b> again.'; return; }
+        if(r==='not_newer'){ updateInfo=null; closeSheet(); toast('You already have this version'); return; }
+        toast(r==='busy'?'An update is already downloading':'Could not start the update');
+      },function(){ unbusy(btn); toast('Sign in again, then try the update'); });
+    };
+  });
+}
+window.onUpdateProgress=function(pct){ var p=document.querySelector('#upProg i'); if(p) p.style.width=Math.max(0,Math.min(100,pct|0))+'%'; var m=$('#upMsg'); if(m) m.textContent='Downloading… '+Math.max(0,Math.min(100,pct|0))+'%'; };
+window.onUpdateResult=function(code){
+  var msgs={
+    installer:'Downloaded and checked. Confirm the update on Android’s screen.',
+    installed:'Updated!', cancelled:'Update cancelled. You can try again any time.',
+    conflict:'This phone has a copy of KickOff signed with an older key. Uninstall it once, install the latest APK from your admin, and sign in. Future updates will then work from here.',
+    storage:'Not enough storage space for the update.', hash_mismatch:'The download was damaged. Try again.', bad_apk:'The update file was not valid. Ask the super admin to publish it again.',
+    not_newer:'You already have this version.', unauthorized:'Sign in again, then try the update.', unavailable:'The update is not available right now. Try again later.',
+    network:'Download failed. Check your internet connection and try again.', failed:'The update failed. Try again.'
+  };
+  var m=msgs[code]||msgs.failed;
+  if(code!=='installer'){ var b=$('#upGo'); if(b) unbusy(b); }
+  if(code==='installer'){ var g=$('#upGo'); if(g) g.textContent='Waiting for you to confirm…'; }
+  var el=$('#upMsg'); if(el) el.textContent=m; else toast(m);
+  if(code==='conflict' || code==='bad_apk') toast(m);
+};
 
 /* ---------- full-screen states (login, password change, league list) ---------- */
 function renderTopActions(){
@@ -345,10 +402,11 @@ function offerAppLock(){
 function accountSheet(){
   var p=session.profile; if(!p) return;
   var role = isSuper()?'Super admin':(p.adminOf||[]).length?'Admin of '+p.adminOf.length+' league'+(p.adminOf.length>1?'s':''):'Member';
-  openSheet('<div class="row" style="margin-bottom:12px"><div class="avatar" style="background:#1e5a3c;width:48px;height:48px">'+esc(initials(p.displayName||p.username))+'</div><div class="grow"><h3 style="margin:0">'+esc(p.displayName)+'</h3><div class="muted small">@'+esc(p.username)+' · '+esc(role)+'</div></div></div>'+
+  openSheet('<div class="row" style="margin-bottom:12px"><div class="avatar" style="background:#1e5a3c;width:48px;height:48px">'+esc(initials(p.displayName||p.username))+'</div><div class="grow"><h3 style="margin:0">'+esc(p.displayName)+'</h3><div class="muted small">@'+esc(p.username)+' · '+esc(role)+'</div><div class="muted small">App version '+esc(appVersion())+'</div></div></div>'+
     '<div class="list">'+
       (session.state==='ready'?'<div class="item" data-act="switchLeague"><span>🏟️</span><div class="grow">Switch league<div class="muted small">'+esc(S?S.league.name:'')+'</div></div><span class="muted">›</span></div>':'')+
       '<div class="item" data-act="changePassword"><span>🔑</span><div class="grow">Change password</div><span class="muted">›</span></div>'+
+      (canSelfUpdate()?'<div class="item" data-act="checkUpdate"><span>⬆️</span><div class="grow">Check for updates<div class="muted small">'+(updateInfo?'Version '+esc(updateInfo.versionName)+' is available':'Installed: '+esc(appVersion()))+'</div></div><span class="muted">›</span></div>':'')+
       (isSuper()?superItems():'')+
     '</div>'+securitySection()+
     '<button class="btn block ghost" style="margin-top:14px" data-act="signOut">Sign out</button>');
@@ -657,6 +715,7 @@ function firebaseCloud(cfg){
     watchContacts:function(id,cb,err){ return F.onSnapshot(F.doc(db,'leagues',id,'private','contacts'),function(s){ cb(s.exists()?s.data():{}); },err); },
     updateLeague:function(id,up){ var u=conv(up); u.updatedAt=F.serverTimestamp(); return F.updateDoc(F.doc(db,'leagues',id),u); },
     updateContacts:function(id,up){ return F.setDoc(F.doc(db,'leagues',id,'private','contacts'), conv(up), {merge:true}); },
+    idToken:function(){ var u=auth.currentUser; return u ? u.getIdToken() : Promise.reject(new Error('signed out')); },
     setupStatus:function(){
       return fetch(apiBase+'/v1/setup-status',{credentials:'omit', cache:'no-store'})
         .then(function(r){ return r.ok ? r.json() : {open:false}; }).then(function(d){ return d && d.open===true; }).catch(function(){ return false; });
@@ -794,7 +853,7 @@ function emptyBox(icon,text,btn){ return '<div class="empty"><div class="big">'+
 var views = {};
 views.home = function(){
   var L=S.league, total=S.fixtures.length, played=S.fixtures.filter(isPlayed).length;
-  var h='<div class="card hero"><div class="row between"><div class="grow"><div class="name">'+esc(L.name)+'</div><div class="muted small">Season '+esc(L.season)+' · '+(L.format==='double'?'Home & away':'Single round-robin')+' · '+esc(roleLabel())+'</div></div>'+
+  var h=updateBanner()+'<div class="card hero"><div class="row between"><div class="grow"><div class="name">'+esc(L.name)+'</div><div class="muted small">Season '+esc(L.season)+' · '+(L.format==='double'?'Home & away':'Single round-robin')+' · '+esc(roleLabel())+'</div></div>'+
     (canEdit()?'<button class="btn sm ghost" data-act="editLeague">Edit</button>':'')+'</div>'+
     '<div class="stats"><div class="stat"><b>'+S.teams.length+'</b><span class="muted small">Teams</span></div><div class="stat"><b>'+S.members.length+'</b><span class="muted small">Players</span></div><div class="stat"><b>'+played+'/'+total+'</b><span class="muted small">Played</span></div></div>'+
     '<div class="progress"><i style="width:'+(total?Math.round(played/total*100):0)+'%"></i></div></div>';
@@ -941,7 +1000,7 @@ views.more = function(){
   h+='<div class="row between"><h2>All players ('+S.members.length+')</h2>'+(canEdit()?'<button class="btn sm" data-act="addMember">+ Add</button>':'')+'</div>';
   h+='<input class="in search" id="memberSearch" placeholder="Search a player to see their schedule" value="'+esc(memberQuery)+'">';
   h+='<div class="list" id="memberList">'+memberListHTML()+'</div>';
-  h+='<div class="muted small" style="text-align:center;margin:18px 0">KickOff Manager 2.0 · signed in as @'+esc(session.profile?session.profile.username:'')+'</div>';
+  h+='<div class="muted small" style="text-align:center;margin:18px 0">KickOff Manager '+esc(appVersion())+' · signed in as @'+esc(session.profile?session.profile.username:'')+'</div>';
   return h;
 };
 
@@ -1405,6 +1464,8 @@ var actions={
   changePassword:function(){ changePasswordSheet(); },
   signOut:function(){ confirmSheet('Sign out?','You’ll need your username and password to sign in again.','Sign out',function(){ signOutNow(); }); },
   setupSuper:function(){ setupSheet(); },
+  checkUpdate:function(){ closeAllSheets(); checkForUpdate(true).then(function(u){ if(u) installUpdateSheet(); }); },
+  installUpdate:function(){ installUpdateSheet(); },
   retry:function(){ location.reload(); }
 };
 document.addEventListener('click',function(e){

@@ -26,6 +26,9 @@ A football league app for organisers, admins and players. League data lives in t
 2. **GitHub:** push or upload the project. The **Build APK** workflow builds it, and you download **KickOff-Manager-APK** from the run's Artifacts.
 3. **Android Studio:** choose **File › Open**, then **Build › Build APK(s)**.
 
+## Updates
+Members update from inside the app (**Update available** › **Update**), with no uninstall and no new login. Each signed build on `release/main` publishes itself. One-time setup: [UPDATES.md](UPDATES.md).
+
 ## Upgrading from 1.x (keep your data)
 1. In the old app, go to **Stats › Back up data** and save the file.
 2. Uninstall the old app, then install 2.0.

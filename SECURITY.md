@@ -33,6 +33,7 @@ Admins **can't** make anyone an admin, change or remove other admins, reset an a
 | The service-account key | Kept only as an encrypted Cloudflare secret, with just two roles: *Firebase Authentication Admin* and *Cloud Datastore User*. It's never in the app or on GitHub. |
 | First-time setup being abused | Needs your `SETUP_KEY` (24+ characters, compared in constant time) and only works while no super admin exists. Remove the key afterwards. |
 | Mistakes or misuse by admins | Every login, password reset, role change and league deletion is recorded in an `audit` log only the super admin can read (Firebase console › Firestore › `audit`). |
+| Fake or tampered updates | Only your GitHub build can publish (it needs `RELEASE_UPLOAD_KEY`). Older versions can't be pushed. Only signed-in, active members can download. The app checks the file's SHA-256 fingerprint, package name and version, and Android refuses any update not signed with your key. Every update still needs the member's confirmation. |
 | Screenshots and recent-apps previews | **Screen privacy** (on by default) blocks them. |
 | Keyboard learning names and numbers | The keyboard is asked not to learn what you type. Autofill is off. |
 
@@ -43,10 +44,7 @@ Admins **can't** make anyone an admin, change or remove other admins, reset an a
 4. **Turn on App lock** and keep a screen lock on your phone. Ask your admins to do the same.
 5. **Remove people** who leave the league, and **disable** logins that are no longer needed.
 6. **Make a backup** now and then (Stats & access › Back up this league).
-7. Before sharing the APK widely, **sign it with your own key**, so nobody can pass off a fake update:
-   - Create a key: `keytool -genkeypair -v -keystore kickoff-release.jks -alias kickoff -keyalg RSA -keysize 4096 -validity 10000`
-   - Base64-encode the key file and add 4 GitHub secrets: `KICKOFF_KEYSTORE_BASE64`, `KICKOFF_KEYSTORE_PASSWORD`, `KICKOFF_KEY_ALIAS`, `KICKOFF_KEY_PASSWORD`.
-   - Never commit the `.jks` file; `.gitignore` already blocks it.
+7. **Sign releases with your own key** (see [UPDATES.md](UPDATES.md)). Android then refuses any "update" signed by someone else, so nobody can pass off a fake version as yours. Keep the key file and its passwords private and backed up. Never commit the `.jks` file; `.gitignore` already blocks it.
 
 ## Limits no app can fix
 - Anyone you add to a league can see that league's data and could screenshot it if you switch Screen privacy off. Only add people you trust with it.

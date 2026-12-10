@@ -6,6 +6,10 @@ plugins {
 // repository secrets). It is never stored in the project. See SECURITY.md.
 def releaseKeystore = System.getenv("KICKOFF_KEYSTORE_FILE")
 
+// Every GitHub build gets a higher version number automatically, so a new APK always
+// installs as an update over the previous one (same signing key required).
+def buildNumber = (System.getenv("GITHUB_RUN_NUMBER") ?: "0") as int
+
 android {
     namespace 'com.kickoff.manager'
     compileSdk 34
@@ -14,8 +18,8 @@ android {
         applicationId "com.kickoff.manager"
         minSdk 26
         targetSdk 34
-        versionCode 4
-        versionName "2.0"
+        versionCode 100 + buildNumber
+        versionName "2.0." + buildNumber
     }
 
     signingConfigs {

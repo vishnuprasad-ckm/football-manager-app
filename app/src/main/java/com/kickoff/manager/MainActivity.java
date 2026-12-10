@@ -2,17 +2,25 @@ package com.kickoff.manager;
 
 import android.app.Activity;
 import android.app.KeyguardManager;
+import android.app.PendingIntent;
 import android.content.ActivityNotFoundException;
+import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageInstaller;
+import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.net.http.SslError;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.PersistableBundle;
 import android.os.SystemClock;
+import android.provider.Settings;
 import android.view.View;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
@@ -35,11 +43,16 @@ import org.json.JSONObject;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.URI;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -47,7 +60,10 @@ import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
+
+import javax.net.ssl.HttpsURLConnection;
 
 /**
  * KickOff Manager host activity.
@@ -84,6 +100,8 @@ public class MainActivity extends Activity {
     private static final int MAX_FILE_BYTES = 10 * 1024 * 1024; // backup files read / written
     private static final int MAX_SHARE_CHARS = 100_000;
     private static final long RELOCK_AFTER_MS = 30_000;       // re-lock after 30 s in background
+    private static final int MAX_APK_BYTES = 25 * 1024 * 1024;
+    private static final String ACTION_INSTALL_STATUS = "com.kickoff.manager.INSTALL_STATUS";
 
     private SecureWebView web;
     private SharedPreferences prefs;
@@ -91,6 +109,8 @@ public class MainActivity extends Activity {
     private String apiHost;      // host of the account Worker from config.json (may be null)
     private String csp;
 
+    private final AtomicBoolean updating = new AtomicBoolean(false);
+    private BroadcastReceiver installReceiver;
     private boolean unlocked = false;
     private boolean authInProgress = false;
     private long backgroundAt = 0;
@@ -180,6 +200,7 @@ public class MainActivity extends Activity {
 
         if (savedInstanceState != null) web.restoreState(savedInstanceState);
         else web.loadUrl(START_URL);
+        registerInstallReceiver();
     }
 
     /* ------------------------------------------------------------------ configuration */
@@ -378,6 +399,10 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (installReceiver != null) {
+            try { unregisterReceiver(installReceiver); } catch (Exception ignored) { }
+            installReceiver = null;
+        }
         if (web != null) {
             web.removeJavascriptInterface("AndroidBridge");
             web.destroy();
@@ -387,6 +412,138 @@ public class MainActivity extends Activity {
 
     private void toast(String msg) {
         runOnUiThread(() -> Toast.makeText(MainActivity.this, msg, Toast.LENGTH_SHORT).show());
+    }
+
+    /* ------------------------------------------------------------------ in-app updates */
+
+    @SuppressWarnings("deprecation")
+    private long installedVersionCode() {
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            return Build.VERSION.SDK_INT >= 28 ? pi.getLongVersionCode() : pi.versionCode;
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    private void updateResult(String code) {
+        final String js = "window.onUpdateResult && window.onUpdateResult(" + JSONObject.quote(code) + ")";
+        runOnUiThread(() -> { if (web != null) web.evaluateJavascript(js, null); });
+    }
+
+    private void updateProgress(int pct) {
+        final String js = "window.onUpdateProgress && window.onUpdateProgress(" + pct + ")";
+        runOnUiThread(() -> { if (web != null) web.evaluateJavascript(js, null); });
+    }
+
+    /** Receives the result of the Android installer session. */
+    private void registerInstallReceiver() {
+        installReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                int status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
+                if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                    @SuppressWarnings("deprecation")
+                    Intent confirm = intent.getParcelableExtra(Intent.EXTRA_INTENT);
+                    if (confirm != null) {
+                        confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        try { startActivity(confirm); } catch (Exception e) { updateResult("failed"); }
+                    }
+                    return;
+                }
+                updating.set(false);
+                if (status == PackageInstaller.STATUS_SUCCESS) updateResult("installed");
+                else if (status == PackageInstaller.STATUS_FAILURE_ABORTED) updateResult("cancelled");
+                else if (status == PackageInstaller.STATUS_FAILURE_CONFLICT || status == PackageInstaller.STATUS_FAILURE_INCOMPATIBLE) updateResult("conflict");
+                else if (status == PackageInstaller.STATUS_FAILURE_STORAGE) updateResult("storage");
+                else updateResult("failed");
+            }
+        };
+        IntentFilter filter = new IntentFilter(ACTION_INSTALL_STATUS);
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(installReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        else registerReceiver(installReceiver, filter);
+    }
+
+    /**
+     * Downloads the published APK from the account Worker (the only allowed host), checks it,
+     * then hands it to Android's installer, which asks the person to confirm the update.
+     * Android itself refuses the update unless it is signed with the same key as this app.
+     */
+    @SuppressWarnings("deprecation")
+    private void downloadAndInstall(final String idToken, final String sha256, final long versionCode) {
+        new Thread(() -> {
+            File dir = new File(getCacheDir(), "updates");
+            File apk = new File(dir, "kickoff-update.apk");
+            HttpsURLConnection c = null;
+            boolean handedToInstaller = false;
+            try {
+                if (!dir.exists() && !dir.mkdirs()) throw new IOException("no cache dir");
+                c = (HttpsURLConnection) new URL("https://" + apiHost + "/v1/app/download?v=" + versionCode).openConnection();
+                c.setInstanceFollowRedirects(false);
+                c.setConnectTimeout(15_000);
+                c.setReadTimeout(30_000);
+                c.setUseCaches(false);
+                c.setRequestProperty("Authorization", "Bearer " + idToken);
+                int code = c.getResponseCode();
+                if (code == 401 || code == 403) { updateResult("unauthorized"); return; }
+                if (code != 200) { updateResult("unavailable"); return; }
+                long total = c.getContentLengthLong();
+                if (total > MAX_APK_BYTES) { updateResult("bad_apk"); return; }
+                MessageDigest md = MessageDigest.getInstance("SHA-256");
+                long done = 0;
+                int lastPct = -1;
+                try (InputStream in = c.getInputStream(); FileOutputStream out = new FileOutputStream(apk)) {
+                    byte[] buf = new byte[32768];
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        done += n;
+                        if (done > MAX_APK_BYTES) { updateResult("bad_apk"); return; }
+                        md.update(buf, 0, n);
+                        out.write(buf, 0, n);
+                        if (total > 0) {
+                            int pct = (int) (done * 100 / total);
+                            if (pct >= lastPct + 5) { lastPct = pct; updateProgress(pct); }
+                        }
+                    }
+                }
+                StringBuilder hex = new StringBuilder();
+                for (byte b : md.digest()) hex.append(String.format(Locale.ROOT, "%02x", b));
+                if (!hex.toString().equals(sha256)) { updateResult("hash_mismatch"); return; }
+
+                PackageManager pm = getPackageManager();
+                PackageInfo info = pm.getPackageArchiveInfo(apk.getAbsolutePath(), 0);
+                long newCode = info == null ? 0 : (Build.VERSION.SDK_INT >= 28 ? info.getLongVersionCode() : info.versionCode);
+                if (info == null || !getPackageName().equals(info.packageName)) { updateResult("bad_apk"); return; }
+                if (newCode <= installedVersionCode()) { updateResult("not_newer"); return; }
+                updateProgress(100);
+
+                PackageInstaller installer = pm.getPackageInstaller();
+                PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+                params.setAppPackageName(getPackageName());
+                int sessionId = installer.createSession(params);
+                try (PackageInstaller.Session session = installer.openSession(sessionId)) {
+                    try (InputStream in = new FileInputStream(apk); OutputStream out = session.openWrite("kickoff.apk", 0, apk.length())) {
+                        byte[] buf = new byte[65536];
+                        int n;
+                        while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+                        session.fsync(out);
+                    }
+                    Intent status = new Intent(ACTION_INSTALL_STATUS).setPackage(getPackageName());
+                    int flags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0);
+                    PendingIntent pi = PendingIntent.getBroadcast(this, sessionId, status, flags);
+                    session.commit(pi.getIntentSender());
+                    handedToInstaller = true;   // the install receiver clears the busy flag from here on
+                }
+                updateResult("installer");
+            } catch (Exception e) {
+                updateResult("network");
+            } finally {
+                if (!handedToInstaller) updating.set(false);
+                if (c != null) c.disconnect();
+                //noinspection ResultOfMethodCallIgnored
+                apk.delete();
+            }
+        }, "update").start();
     }
 
     /* ------------------------------------------------------------------ JavaScript bridge */
@@ -442,6 +599,44 @@ public class MainActivity extends Activity {
                     toast("No file app available");
                 }
             });
+        }
+
+        @JavascriptInterface
+        public String getAppVersion() {
+            try {
+                return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            } catch (Exception e) {
+                return "";
+            }
+        }
+
+        @JavascriptInterface
+        public String getAppVersionCode() {
+            return String.valueOf(installedVersionCode());
+        }
+
+        /** Starts an in-app update. Returns "started", "needs_permission", "busy", "not_configured" or "invalid". */
+        @JavascriptInterface
+        public String installUpdate(String idToken, String sha256, String versionCode) {
+            if (apiHost == null) return "not_configured";
+            if (idToken == null || idToken.length() > 4096 || !idToken.matches("^[A-Za-z0-9_.-]+$")) return "invalid";
+            if (sha256 == null || !sha256.matches("^[0-9a-f]{64}$")) return "invalid";
+            if (versionCode == null || !versionCode.matches("^[0-9]{1,10}$")) return "invalid";
+            long vc = Long.parseLong(versionCode);
+            if (vc <= installedVersionCode()) return "not_newer";
+            if (!getPackageManager().canRequestPackageInstalls()) {
+                runOnUiThread(() -> {
+                    try {
+                        startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName())));
+                    } catch (ActivityNotFoundException e) {
+                        toast("Allow KickOff to install apps in Settings › Apps › Special app access");
+                    }
+                });
+                return "needs_permission";
+            }
+            if (!updating.compareAndSet(false, true)) return "busy";
+            downloadAndInstall(idToken, sha256, vc);
+            return "started";
         }
 
         @JavascriptInterface
