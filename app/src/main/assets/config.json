@@ -1,0 +1,9 @@
+{
+  "firebase": {
+    "apiKey": "PASTE_API_KEY",
+    "authDomain": "PASTE_PROJECT_ID.firebaseapp.com",
+    "projectId": "PASTE_PROJECT_ID",
+    "appId": "PASTE_APP_ID"
+  },
+  "apiUrl": "https://PASTE_WORKER_NAME.PASTE_SUBDOMAIN.workers.dev"
+}

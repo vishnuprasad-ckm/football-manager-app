@@ -15,10 +15,8 @@ function blankState(){
     teams:[], members:[], fixtures:[], byes:[]
   };
 }
-var S;
-// On Android, data goes to an encrypted file (AES-256-GCM, key in the Android Keystore).
-// In a browser preview it falls back to this browser's own storage.
-var NATIVE = !!(window.AndroidBridge && typeof AndroidBridge.loadData === 'function');
+var S=null;
+var NATIVE = !!(window.AndroidBridge && typeof AndroidBridge.getSecurity === 'function');
 var MAX_BACKUP_CHARS = 10*1024*1024;
 
 /* ---------- strict validation of everything stored or imported ---------- */
@@ -74,15 +72,603 @@ function sanitizeState(d){
   return out;
 }
 
-function load(){
-  var raw='';
-  try{ raw = NATIVE ? AndroidBridge.loadData() : localStorage.getItem(KEY); }catch(e){ raw=''; }
-  try{ S = raw ? sanitizeState(JSON.parse(raw)) : blankState(); }catch(e){ S = blankState(); }
+/* =====================================================================
+   Cloud: Firebase login + live league data; the account Worker does admin-only actions.
+   ===================================================================== */
+var CFG=null, Cloud=null;
+var session={state:'loading', user:null, profile:null, leagues:null, leagueId:null, doc:null, contacts:{}, error:''};
+var synced=null;          // last league state seen from / written to the cloud (saves send only the difference)
+var unsubLeague=null, unsubContacts=null, unsubProfile=null, pendingRender=false, pendingImport=null;
+var USERNAME_RE=/^[a-z0-9][a-z0-9._]{2,19}$/;
+var LAST_LEAGUE_KEY='kickoff-last-league';
+
+function isSuper(){ return !!(session.profile && session.profile.role==='superadmin' && !session.profile.disabled); }
+function myLeagueRole(){ var m=session.doc&&session.doc.members&&session.user&&session.doc.members[session.user.uid]; return m?m.role:null; }
+function canEdit(){ return isSuper() || myLeagueRole()==='admin'; }
+function needEdit(){ if(canEdit()) return true; toast('Only league admins can change this'); return false; }
+function roleLabel(){ return isSuper()?'Super admin':myLeagueRole()==='admin'?'League admin':'Member'; }
+function accountForPlayer(pid){
+  var mem=(session.doc&&session.doc.members)||{};
+  for(var k in mem){ if(mem[k] && mem[k].playerId===pid) return {uid:k, username:mem[k].username, role:mem[k].role}; }
+  return null;
+}
+
+/* ---------- league document <-> app state ---------- */
+function mapVals(m){
+  if(!m || typeof m!=='object') return [];
+  return Object.keys(m).map(function(k){ var v=m[k]; return (v && typeof v==='object' && v.id===k) ? v : null; }).filter(Boolean);
+}
+function docToState(doc, contacts){
+  var raw={
+    league: Object.assign({}, (doc.settings && typeof doc.settings==='object') ? doc.settings : {}, {name:doc.name, season:doc.season}),
+    teams: mapVals(doc.teams),
+    members: mapVals(doc.players).map(function(p){ var c=Object.assign({},p); c.phone=(contacts && typeof contacts[p.id]==='string') ? contacts[p.id] : ''; return c; }),
+    fixtures: mapVals(doc.fixtures),
+    byes: Array.isArray(doc.byes) ? doc.byes : []
+  };
+  return sanitizeState(raw);
+}
+function byId(arr){ var o={}; arr.forEach(function(x){ o[x.id]=x; }); return o; }
+function leagueFields(s){
+  var L=s.league;
+  return { name:L.name, season:L.season,
+    settings:{format:L.format, startDate:L.startDate, daysBetween:L.daysBetween, times:L.times, venues:L.venues, ptsWin:L.ptsWin, ptsDraw:L.ptsDraw, shuffle:L.shuffle},
+    teams:byId(s.teams), players:byId(s.members.map(function(m){ var c=Object.assign({},m); delete c.phone; return c; })),
+    fixtures:byId(s.fixtures), byes:s.byes };
+}
+function contactsOf(s){ var o={}; s.members.forEach(function(m){ if(m.phone) o[m.id]=m.phone; }); return o; }
+function diffLeague(a,b){
+  var up={}, n=0;
+  ['name','season','settings','byes'].forEach(function(k){ if(JSON.stringify(a[k])!==JSON.stringify(b[k])){ up[k]=b[k]; n++; } });
+  ['teams','players','fixtures'].forEach(function(k){
+    var ak=a[k]||{}, bk=b[k]||{};
+    Object.keys(bk).forEach(function(id){ if(JSON.stringify(ak[id])!==JSON.stringify(bk[id])){ up[k+'.'+id]=bk[id]; n++; } });
+    Object.keys(ak).forEach(function(id){ if(!(id in bk)){ up[k+'.'+id]=Cloud.DELETE; n++; } });
+  });
+  return n?up:null;
 }
 function save(){
-  var json=JSON.stringify(S), ok=true;
-  try{ ok = NATIVE ? AndroidBridge.saveData(json) : (localStorage.setItem(KEY,json), true); }catch(e){ ok=false; }
-  if(!ok) toast('Could not save on this device');
+  if(!session.leagueId || !synced || !S) return;
+  if(!canEdit()){ toast('Only league admins can change this'); return; }
+  var up=diffLeague(leagueFields(synced), leagueFields(S));
+  var cb=contactsOf(synced), ca=contactsOf(S), cup={}, cn=0;
+  Object.keys(ca).forEach(function(id){ if(cb[id]!==ca[id]){ cup[id]=ca[id]; cn++; } });
+  Object.keys(cb).forEach(function(id){ if(!(id in ca)){ cup[id]=Cloud.DELETE; cn++; } });
+  synced=JSON.parse(JSON.stringify(S));
+  if(up) Cloud.updateLeague(session.leagueId, up).catch(saveFailed);
+  if(cn) Cloud.updateContacts(session.leagueId, cup).catch(saveFailed);
+}
+function saveFailed(e){
+  toast(e && e.code==='permission-denied' ? 'You don’t have permission to change this league any more' : 'Could not save to the cloud. Check your connection.');
+}
+
+/* ---------- opening a league (live updates) ---------- */
+function closeLeague(){
+  if(unsubLeague){ try{ unsubLeague(); }catch(e){} unsubLeague=null; }
+  if(unsubContacts){ try{ unsubContacts(); }catch(e){} unsubContacts=null; }
+  session.leagueId=null; session.doc=null; session.contacts={}; S=null; synced=null;
+}
+function openLeague(id){
+  closeLeague();
+  session.leagueId=id; session.state='loadingLeague'; view='home'; navStack=[]; fixRound='all'; fixTeam='all'; memberQuery='';
+  try{ localStorage.setItem(LAST_LEAGUE_KEY, id); }catch(e){}
+  render();
+  unsubLeague=Cloud.watchLeague(id, function(doc){
+    if(session.leagueId!==id) return;
+    if(!doc){ leagueGone(); return; }
+    session.doc=doc;
+    var admin=canEdit();
+    if(admin && !unsubContacts) unsubContacts=Cloud.watchContacts(id, function(c){ if(session.leagueId!==id) return; session.contacts=c||{}; applyRemote(); }, function(){});
+    if(!admin && unsubContacts){ unsubContacts(); unsubContacts=null; session.contacts={}; }
+    applyRemote();
+  }, function(){ if(session.leagueId===id) leagueGone(); });
+}
+function leagueGone(){
+  toast('This league isn’t available to you');
+  try{ localStorage.removeItem(LAST_LEAGUE_KEY); }catch(e){}
+  closeLeague(); session.leagues=null; session.state='pick'; closeAllSheets(); render();
+}
+function applyRemote(){
+  S=docToState(session.doc, session.contacts);
+  synced=JSON.parse(JSON.stringify(S));
+  if(pendingImport && pendingImport.leagueId===session.leagueId && canEdit()){
+    var imp=pendingImport.data; pendingImport=null;
+    imp.league.name=S.league.name; imp.league.season=S.league.season;
+    S=imp; save(); toast('Backup imported: '+S.teams.length+' teams, '+S.members.length+' players');
+  }
+  if(session.state!=='ready'){ session.state='ready'; }
+  if(view==='team' && !team(param)) { view='teams'; navStack=[]; }
+  if(view==='member' && !member(param)) { view='more'; navStack=[]; }
+  if(sheets.length) pendingRender=true; else render();
+}
+
+/* ---------- start-up and sign-in state ---------- */
+function boot(){
+  fetch('config.json',{cache:'no-store'}).then(function(r){ return r.ok ? r.json() : null; }).catch(function(){ return null; }).then(function(cfg){
+    CFG=cfg;
+    if(typeof window.__KICKOFF_TEST_CLOUD__==='function') Cloud=window.__KICKOFF_TEST_CLOUD__(cfg);
+    else if(!configReady(cfg) || !window.FirebaseSDK){ session.state='config'; render(); return; }
+    else { try{ Cloud=firebaseCloud(cfg); }catch(e){ session.state='config'; render(); return; } }
+    Cloud.onAuth(onAuthChanged);
+  });
+}
+function configReady(c){
+  return !!(c && c.firebase && /^[A-Za-z0-9_-]{20,}$/.test(c.firebase.apiKey||'') && /^[a-z0-9-]{4,40}$/.test(c.firebase.projectId||'')
+    && /^https:\/\/[a-z0-9.-]+\.[a-z]{2,}\/?$/.test(c.apiUrl||''));
+}
+function onAuthChanged(user){
+  if(unsubProfile){ try{ unsubProfile(); }catch(e){} unsubProfile=null; }
+  closeLeague(); closeAllSheets();
+  session.user=user; session.profile=null; session.leagues=null;
+  if(!user){ session.state='login'; render(); return; }
+  session.state='loading'; render();
+  unsubProfile=Cloud.watchProfile(user.uid, function(p){
+    var was=session.state, first=!session.profile;
+    session.profile=p;
+    if(!p){ session.state='noprofile'; render(); return; }
+    if(p.disabled){ toast('This account has been disabled'); signOutNow(); return; }
+    if(p.mustChangePassword){ closeLeague(); session.state='changePassword'; render(); return; }
+    if(first || was==='changePassword' || was==='loading' || was==='noprofile'){ enterLeagues(); return; }
+    session.leagues=null;                       // league list changed (added to / removed from a league)
+    if(session.state==='pick') render();
+    else if(session.state==='ready') render();
+  }, function(){ session.state='noprofile'; render(); });
+}
+function enterLeagues(){
+  var ids=session.profile.leagues||[], last=null;
+  try{ last=localStorage.getItem(LAST_LEAGUE_KEY); }catch(e){}
+  if(last && (ids.indexOf(last)>=0 || isSuper())){ openLeague(last); return; }
+  if(ids.length===1 && !isSuper()){ openLeague(ids[0]); return; }
+  session.state='pick'; render();
+}
+function loadLeagueList(){
+  var p = isSuper() ? Cloud.listAllLeagues()
+    : Promise.all((session.profile.leagues||[]).map(function(id){ return Cloud.getLeague(id).catch(function(){ return null; }); }));
+  return p.then(function(list){
+    session.leagues=(list||[]).filter(Boolean).map(function(d){
+      var m=d.members && session.user && d.members[session.user.uid];
+      return {id:d.id, name:cleanStr(d.name,50)||'League', season:cleanStr(d.season,20), role:isSuper()?'Super admin':(m&&m.role==='admin'?'Admin':'Member'),
+        teams:d.teams?Object.keys(d.teams).length:0, people:d.members?Object.keys(d.members).length:0};
+    }).sort(function(a,b){ return a.name.localeCompare(b.name); });
+    return session.leagues;
+  });
+}
+function signOutNow(){
+  closeLeague(); closeAllSheets();
+  try{ localStorage.removeItem(LAST_LEAGUE_KEY); }catch(e){}
+  Promise.resolve(Cloud && Cloud.signOut()).catch(function(){});
+}
+
+/* ---------- full-screen states (login, password change, league list) ---------- */
+function renderTopActions(){
+  var t=$('#topActions');
+  var signedIn = session.user && session.profile && session.state!=='changePassword';
+  t.innerHTML = signedIn ? '<button class="acct" data-act="account" aria-label="Account">'+esc(initials(session.profile.displayName||session.profile.username))+'</button>' : '';
+}
+function screenBox(inner){ return '<div class="authbox">'+inner+'</div>'; }
+function renderScreen(){
+  var st=session.state, h='';
+  $('#fab').classList.add('hidden');
+  $('#backBtn').classList.remove('show');
+  $('#title').classList.remove('switch');
+  $('#title').textContent = st==='pick' ? 'Your leagues' : 'KickOff Manager';
+  if(st==='loading' || st==='loadingLeague'){
+    h=screenBox('<div class="spinner"></div><p class="muted">'+(st==='loading'?'Signing in…':'Opening league…')+'</p>');
+  } else if(st==='config'){
+    h=screenBox('<div class="logo">⚙️</div><h2 class="authh">Almost there</h2><p class="muted">This copy of the app isn’t connected to your Firebase project yet. Fill in <b>app/src/main/assets/config.json</b> and rebuild. The steps are in <b>firebase/SETUP.md</b>.</p>');
+  } else if(st==='login'){
+    h=screenBox('<div class="logo">⚽</div><h2 class="authh">KickOff Manager</h2><p class="muted">Sign in with the username and password your league admin gave you.</p>'+
+      '<form id="loginForm" novalidate><label class="f"><span>Username</span><input class="in" id="lgUser" autocapitalize="none" autocomplete="username" spellcheck="false" maxlength="20"></label>'+
+      '<label class="f"><span>Password</span><input class="in" id="lgPass" type="password" autocomplete="current-password" maxlength="128"></label>'+
+      '<button class="btn primary block" id="lgGo" type="submit">Sign in</button></form>'+
+      '<p class="muted small" style="margin-top:16px">Forgot your password? Ask your league admin to reset it.</p>'+
+      '<button class="btn ghost sm" data-act="setupSuper" style="margin-top:6px">First-time setup (super admin)</button>');
+  } else if(st==='changePassword'){
+    h=screenBox('<div class="logo">🔑</div><h2 class="authh">Choose your own password</h2><p class="muted">Welcome'+(session.profile?', '+esc(session.profile.displayName):'')+'! Replace the temporary password before you continue.</p>'+
+      '<form id="pwForm" novalidate><label class="f"><span>New password (at least 8 characters, letters and numbers)</span><input class="in" id="pwNew" type="password" autocomplete="new-password" maxlength="128"></label>'+
+      '<label class="f"><span>Repeat new password</span><input class="in" id="pwNew2" type="password" autocomplete="new-password" maxlength="128"></label>'+
+      '<button class="btn primary block" type="submit" id="pwGo">Save password</button></form>'+
+      '<button class="btn ghost sm" data-act="signOut" style="margin-top:14px">Sign out</button>');
+  } else if(st==='noprofile'){
+    h=screenBox('<div class="logo">🙈</div><h2 class="authh">Account not set up</h2><p class="muted">You’re signed in, but this account has no profile, or the database rules aren’t published yet. Ask the super admin.</p>'+
+      '<div class="btns" style="justify-content:center"><button class="btn" data-act="retry">Try again</button><button class="btn ghost" data-act="signOut">Sign out</button></div>');
+  } else if(st==='pick'){
+    h='<div class="muted small" style="margin:0 2px 10px">Signed in as <b>'+esc(session.profile.displayName)+'</b> (@'+esc(session.profile.username)+')</div><div id="leagueList">'+(session.leagues?leagueListHTML():'<div class="empty"><div class="spinner"></div></div>')+'</div>';
+    if(isSuper()) h+='<h2>Super admin</h2><div class="list">'+superItems()+'</div>';
+    if(!session.leagues) loadLeagueList().then(function(){ if(session.state==='pick'){ var el=$('#leagueList'); if(el) el.innerHTML=leagueListHTML(); } }, function(){ var el=$('#leagueList'); if(el) el.innerHTML='<div class="card muted small">Could not load your leagues. Check your connection. <a class="tel" href="#" data-act="retry">Try again</a></div>'; });
+  }
+  $('#main').innerHTML=h;
+  bindScreen();
+}
+function superItems(){
+  return '<div class="item" data-act="newLeague"><span>➕</span><div class="grow">New league<div class="muted small">Create a league and choose its admins</div></div><span class="muted">›</span></div>'+
+    '<div class="item" data-act="importAsLeague"><span>📥</span><div class="grow">Import a backup as a new league<div class="muted small">Bring in data from the offline app</div></div><span class="muted">›</span></div>'+
+    '<div class="item" data-act="manageUsers"><span>👥</span><div class="grow">Manage users<div class="muted small">Logins, password resets, disable accounts</div></div><span class="muted">›</span></div>';
+}
+function leagueListHTML(){
+  var L=session.leagues||[];
+  if(!L.length) return '<div class="card muted small">'+(isSuper()?'No leagues yet. Create one below.':'You haven’t been added to a league yet. Ask your league admin.')+'</div>';
+  return '<div class="list">'+L.map(function(l){
+    return '<div class="item" data-act="pickLeague" data-id="'+esc(l.id)+'"><div class="avatar" style="background:#1e5a3c">'+esc(initials(l.name))+'</div><div class="grow"><b>'+esc(l.name)+'</b>'+(l.id===session.leagueId?' <span class="badge ok">Open</span>':'')+
+      '<div class="muted small">'+(l.season?esc(l.season)+' · ':'')+l.teams+' teams · '+esc(l.role)+'</div></div><span class="muted">›</span></div>';
+  }).join('')+'</div>';
+}
+function strongEnough(pw){ return pw.length>=8 && /[A-Za-z]/.test(pw) && /[0-9]/.test(pw); }
+function authErrorText(e){
+  var c=e && e.code || '';
+  if(/invalid-credential|wrong-password|user-not-found|invalid-email|invalid-login/.test(c)) return 'Wrong username or password';
+  if(/too-many-requests/.test(c)) return 'Too many attempts. Wait a few minutes and try again.';
+  if(/user-disabled/.test(c)) return 'This account has been disabled. Contact the super admin.';
+  if(/network/.test(c)) return 'No internet connection';
+  if(/requires-recent-login/.test(c)) return 'Please sign out and sign in again, then change your password';
+  if(/weak-password/.test(c)) return 'That password is too weak';
+  return 'Something went wrong. Try again.';
+}
+function bindScreen(){
+  var lf=$('#loginForm');
+  if(lf) lf.onsubmit=function(e){
+    e.preventDefault();
+    var u=$('#lgUser').value.trim().toLowerCase(), p=$('#lgPass').value, b=$('#lgGo');
+    if(!u || !p){ toast('Enter your username and password'); return; }
+    if(!USERNAME_RE.test(u)){ toast('Wrong username or password'); return; }
+    b.disabled=true; b.textContent='Signing in…';
+    Cloud.signIn(u,p).catch(function(err){ b.disabled=false; b.textContent='Sign in'; toast(authErrorText(err)); });
+  };
+  var pf=$('#pwForm');
+  if(pf) pf.onsubmit=function(e){
+    e.preventDefault();
+    var a=$('#pwNew').value, c=$('#pwNew2').value, b=$('#pwGo');
+    if(!strongEnough(a)){ toast('Use at least 8 characters with letters and numbers'); return; }
+    if(a!==c){ toast('The passwords do not match'); return; }
+    if(session.profile && a.toLowerCase().indexOf(session.profile.username)>=0){ toast('Don’t include your username in the password'); return; }
+    b.disabled=true; b.textContent='Saving…';
+    Cloud.changePassword(null,a).then(function(){ return Cloud.markPasswordChanged(session.user.uid); }).then(function(){
+      toast('Password saved'); offerAppLock();
+    }).catch(function(err){ b.disabled=false; b.textContent='Save password'; toast(authErrorText(err)); });
+  };
+}
+function offerAppLock(){
+  if(!NATIVE) return;
+  var sec=securityInfo(); if(!sec || sec.appLock || !sec.deviceSecure) return;
+  setTimeout(function(){
+    openSheet('<h3>Open the app with your fingerprint?</h3><p class="muted">Turn on App lock to open KickOff Manager with your phone’s fingerprint, face or PIN, without typing your password again.</p>'+
+      '<div class="btns"><button class="btn primary grow" id="alOn">Turn on App lock</button><button class="btn" id="alNo">Not now</button></div>',function(el){
+      el.querySelector('#alOn').onclick=function(){ var r=''; try{ r=AndroidBridge.setAppLock(true); }catch(x){} closeSheet(); toast(r==='ok'?'App lock on':'Set a screen lock on your phone first'); };
+      el.querySelector('#alNo').onclick=closeSheet;
+    });
+  },400);
+}
+
+/* ---------- account, leagues, super admin ---------- */
+function accountSheet(){
+  var p=session.profile; if(!p) return;
+  var role = isSuper()?'Super admin':(p.adminOf||[]).length?'Admin of '+p.adminOf.length+' league'+(p.adminOf.length>1?'s':''):'Member';
+  openSheet('<div class="row" style="margin-bottom:12px"><div class="avatar" style="background:#1e5a3c;width:48px;height:48px">'+esc(initials(p.displayName||p.username))+'</div><div class="grow"><h3 style="margin:0">'+esc(p.displayName)+'</h3><div class="muted small">@'+esc(p.username)+' · '+esc(role)+'</div></div></div>'+
+    '<div class="list">'+
+      (session.state==='ready'?'<div class="item" data-act="switchLeague"><span>🏟️</span><div class="grow">Switch league<div class="muted small">'+esc(S?S.league.name:'')+'</div></div><span class="muted">›</span></div>':'')+
+      '<div class="item" data-act="changePassword"><span>🔑</span><div class="grow">Change password</div><span class="muted">›</span></div>'+
+      (isSuper()?superItems():'')+
+    '</div>'+securitySection()+
+    '<button class="btn block ghost" style="margin-top:14px" data-act="signOut">Sign out</button>');
+}
+function leagueSwitcher(){
+  var sh=openSheet('<h3>Leagues</h3><div id="lsList"><div class="empty"><div class="spinner"></div></div></div>'+(isSuper()?'<div class="list" style="margin-top:10px">'+superItems()+'</div>':''));
+  loadLeagueList().then(function(){ var el=sh.querySelector('#lsList'); if(el) el.innerHTML=leagueListHTML(); }, function(){ var el=sh.querySelector('#lsList'); if(el) el.innerHTML='<div class="card muted small">Could not load leagues.</div>'; });
+}
+function apiError(e){ return (e && e.message && !/^Error \d+$/.test(e.message)) ? e.message : (e && e.status ? 'Request failed ('+e.status+')' : 'Could not reach the server. Check your connection.'); }
+function busy(btn,label){ btn.disabled=true; btn.dataset.label=btn.textContent; btn.textContent=label||'Please wait…'; }
+function unbusy(btn){ btn.disabled=false; if(btn.dataset.label) btn.textContent=btn.dataset.label; }
+function newLeagueSheet(){
+  openSheet('<h3>New league</h3><label class="f"><span>League name</span><input class="in" id="nlName" maxlength="50" placeholder="e.g. Sunday Super League"></label>'+
+    '<label class="f"><span>Season</span><input class="in" id="nlSeason" maxlength="20" value="'+esc(String(new Date().getFullYear()))+'"></label>'+
+    '<div class="btns"><button class="btn primary grow" id="nlGo">Create league</button><button class="btn" id="nlNo">Cancel</button></div>',function(el){
+    el.querySelector('#nlNo').onclick=closeSheet;
+    el.querySelector('#nlGo').onclick=function(){
+      var name=val(el,'#nlName'), btn=this; if(!name){ toast('Enter a league name'); return; }
+      busy(btn,'Creating…');
+      Cloud.api('leagues.create',{name:name, season:val(el,'#nlSeason')}).then(function(r){
+        closeAllSheets(); session.leagues=null; openLeague(r.leagueId); toast('League created. Add teams, then give people access under Stats & access.');
+      },function(e){ unbusy(btn); toast(apiError(e)); });
+    };
+  });
+}
+function createLeagueFromBackup(clean){
+  toast('Creating league…');
+  Cloud.api('leagues.create',{name:clean.league.name, season:clean.league.season}).then(function(r){
+    pendingImport={leagueId:r.leagueId, data:clean}; session.leagues=null; openLeague(r.leagueId);
+  },function(e){ toast(apiError(e)); });
+}
+function deleteLeagueSheet(){
+  var name=S.league.name;
+  openSheet('<h3>Delete “'+esc(name)+'”?</h3><p class="muted">The league, its teams, players, matches and everyone’s access to it are removed for good. Logins themselves are kept.</p>'+
+    '<label class="f"><span>Type the league name to confirm</span><input class="in" id="dlName" autocomplete="off"></label>'+
+    '<div class="btns"><button class="btn danger grow" id="dlGo">Delete league</button><button class="btn" id="dlNo">Cancel</button></div>',function(el){
+    el.querySelector('#dlNo').onclick=closeSheet;
+    el.querySelector('#dlGo').onclick=function(){
+      if(val(el,'#dlName')!==name){ toast('The name doesn’t match'); return; }
+      var btn=this, id=session.leagueId; busy(btn,'Deleting…');
+      Cloud.api('leagues.delete',{leagueId:id}).then(function(){
+        try{ localStorage.removeItem(LAST_LEAGUE_KEY); }catch(e){}
+        closeAllSheets(); closeLeague(); session.leagues=null; session.state='pick'; render(); toast('League deleted');
+      },function(e){ unbusy(btn); toast(apiError(e)); });
+    };
+  });
+}
+function setupSheet(){
+  openSheet('<h3>First-time setup</h3><p class="muted small">Creates the super admin account. This works only once, with the SETUP_KEY you put in the Cloudflare Worker.</p>'+
+    '<label class="f"><span>Setup key</span><input class="in" id="suKey" type="password" autocomplete="off" spellcheck="false"></label>'+
+    '<label class="f"><span>Your name</span><input class="in" id="suName" maxlength="50"></label>'+
+    '<label class="f"><span>Username (3–20: letters, numbers, . or _)</span><input class="in" id="suUser" autocapitalize="none" spellcheck="false" maxlength="20"></label>'+
+    '<label class="f"><span>Password (at least 10 characters)</span><input class="in" id="suPw" type="password" autocomplete="new-password" maxlength="128"></label>'+
+    '<label class="f"><span>Repeat password</span><input class="in" id="suPw2" type="password" autocomplete="new-password" maxlength="128"></label>'+
+    '<div class="btns"><button class="btn primary grow" id="suGo">Create super admin</button><button class="btn" id="suNo">Cancel</button></div>',function(el){
+    el.querySelector('#suNo').onclick=closeSheet;
+    el.querySelector('#suGo').onclick=function(){
+      var u=val(el,'#suUser').toLowerCase(), pw=el.querySelector('#suPw').value, btn=this;
+      if(!USERNAME_RE.test(u)){ toast('Usernames are 3–20 characters: letters, numbers, . or _'); return; }
+      if(pw.length<10 || !/[A-Za-z]/.test(pw) || !/[0-9]/.test(pw)){ toast('Use at least 10 characters with letters and numbers'); return; }
+      if(pw!==el.querySelector('#suPw2').value){ toast('The passwords do not match'); return; }
+      busy(btn,'Creating…');
+      Cloud.api('setup',{setupKey:el.querySelector('#suKey').value, username:u, password:pw, displayName:val(el,'#suName')},true).then(function(){
+        closeSheet(); var lu=$('#lgUser'); if(lu) lu.value=u; toast('Super admin created. Sign in now, then remove SETUP_KEY from Cloudflare.');
+      },function(e){ unbusy(btn); toast(apiError(e)); });
+    };
+  });
+}
+function changePasswordSheet(){
+  openSheet('<h3>Change password</h3><label class="f"><span>Current password</span><input class="in" id="cpOld" type="password" autocomplete="current-password" maxlength="128"></label>'+
+    '<label class="f"><span>New password (at least 8 characters, letters and numbers)</span><input class="in" id="cpNew" type="password" autocomplete="new-password" maxlength="128"></label>'+
+    '<label class="f"><span>Repeat new password</span><input class="in" id="cpNew2" type="password" autocomplete="new-password" maxlength="128"></label>'+
+    '<div class="btns"><button class="btn primary grow" id="cpGo">Save</button><button class="btn" id="cpNo">Cancel</button></div>',function(el){
+    el.querySelector('#cpNo').onclick=closeSheet;
+    el.querySelector('#cpGo').onclick=function(){
+      var o=el.querySelector('#cpOld').value, a=el.querySelector('#cpNew').value, btn=this;
+      if(!o){ toast('Enter your current password'); return; }
+      if(!strongEnough(a)){ toast('Use at least 8 characters with letters and numbers'); return; }
+      if(a!==el.querySelector('#cpNew2').value){ toast('The passwords do not match'); return; }
+      busy(btn,'Saving…');
+      Cloud.changePassword(o,a).then(function(){ closeAllSheets(); toast('Password changed'); },function(e){ unbusy(btn); toast(authErrorText(e)); });
+    };
+  });
+}
+
+/* ---------- league access: logins, admins, members ---------- */
+function leaguePeople(){
+  var mem=(session.doc && session.doc.members) || {};
+  return Object.keys(mem).map(function(uid){ var m=mem[uid]||{}; return {uid:uid, username:cleanStr(m.username,20), name:cleanStr(m.displayName,50)||cleanStr(m.username,20), role:m.role==='admin'?'admin':'member', playerId:m.playerId||null}; })
+    .sort(function(a,b){ return (a.role===b.role?0:a.role==='admin'?-1:1) || a.name.localeCompare(b.name); });
+}
+function accessSection(){
+  var people=leaguePeople();
+  var h='<div class="row between"><h2>People with access ('+people.length+')</h2></div>';
+  h+= people.length ? '<div class="list">'+people.map(function(p){
+      var pl=p.playerId?member(p.playerId):null;
+      return '<div class="item" data-act="openPerson" data-uid="'+esc(p.uid)+'"><div class="avatar" style="background:'+(p.role==='admin'?'#7c5a12':'#1e5a3c')+'">'+esc(initials(p.name))+'</div><div class="grow"><b>'+esc(p.name)+'</b> <span class="badge'+(p.role==='admin'?' live':'')+'">'+(p.role==='admin'?'Admin':'Member')+'</span>'+
+        '<div class="muted small">@'+esc(p.username)+(pl?' · plays as '+esc(pl.name):'')+'</div></div><span class="muted">›</span></div>';
+    }).join('')+'</div>' : '<div class="card muted small">Nobody has access yet. Create logins for players, or add people who already have one.</div>';
+  h+='<div class="btns" style="margin-top:4px"><button class="btn sm" data-act="createLogin">+ Create a login</button><button class="btn sm ghost" data-act="addExisting">Add an existing user</button></div>';
+  return h;
+}
+function suggestUsername(name){
+  var p=String(name||'').toLowerCase().normalize('NFKD').replace(/[^a-z0-9 ]/g,'').trim().split(/\s+/).filter(Boolean);
+  var u=(p[0]||'player')+(p.length>1?'.'+p[p.length-1]:'');
+  return u.slice(0,20).replace(/^[^a-z0-9]+/,'') || 'player';
+}
+function playerOptions(selected){
+  var linked={}; leaguePeople().forEach(function(p){ if(p.playerId) linked[p.playerId]=1; });
+  return '<option value="">Not a player in this league</option>'+S.members.slice().sort(function(a,b){return a.name.localeCompare(b.name);}).map(function(m){
+    if(linked[m.id] && m.id!==selected) return '';
+    return '<option value="'+esc(m.id)+'" '+(m.id===selected?'selected':'')+'>'+esc(m.name)+' ('+esc(tname(m.teamId))+')</option>';
+  }).join('');
+}
+function createLoginSheet(opts){
+  opts=opts||{};
+  var pl=opts.playerId?member(opts.playerId):null;
+  openSheet('<h3>Create a login</h3><p class="muted small">You’ll get a temporary password to give to the person. They must change it when they first sign in.</p>'+
+    '<label class="f"><span>Full name</span><input class="in" id="clName" maxlength="50" value="'+esc(pl?pl.name:'')+'"></label>'+
+    '<label class="f"><span>Username (3–20: letters, numbers, . or _)</span><input class="in" id="clUser" autocapitalize="none" spellcheck="false" maxlength="20" value="'+esc(pl?suggestUsername(pl.name):'')+'"></label>'+
+    '<label class="f"><span>Player in this league</span><select class="in" id="clPlayer">'+playerOptions(pl?pl.id:'')+'</select></label>'+
+    (isSuper()?'<label class="f"><span>Access</span><select class="in" id="clRole"><option value="member">Member: can view the league</option><option value="admin">Admin: can manage the league</option></select></label>':'')+
+    '<div class="btns"><button class="btn primary grow" id="clGo">Create login</button><button class="btn" id="clNo">Cancel</button></div>',function(el){
+    var nameIn=el.querySelector('#clName'), userIn=el.querySelector('#clUser'), touched=!!pl;
+    userIn.oninput=function(){ touched=true; };
+    nameIn.oninput=function(){ if(!touched) userIn.value=suggestUsername(nameIn.value); };
+    el.querySelector('#clPlayer').onchange=function(){ var m=member(this.value); if(m && !nameIn.value){ nameIn.value=m.name; if(!touched) userIn.value=suggestUsername(m.name); } };
+    el.querySelector('#clNo').onclick=closeSheet;
+    el.querySelector('#clGo').onclick=function(){
+      var name=val(el,'#clName'), u=val(el,'#clUser').toLowerCase(), btn=this;
+      if(!name){ toast('Enter the person’s name'); return; }
+      if(!USERNAME_RE.test(u)){ toast('Usernames are 3–20 characters: letters, numbers, . or _ (start with a letter or number)'); return; }
+      var role=isSuper()?val(el,'#clRole'):'member';
+      busy(btn,'Creating…');
+      Cloud.api('users.create',{username:u, displayName:name, leagueId:session.leagueId, leagueRole:role, playerId:val(el,'#clPlayer')||null}).then(function(r){
+        closeAllSheets(); credentialsSheet(name, r.username, r.tempPassword, true);
+      },function(e){ unbusy(btn); toast(apiError(e)); });
+    };
+  });
+}
+function credentialsSheet(name, username, temp, isNew){
+  var msg='Hi '+name.split(' ')[0]+', here is your KickOff Manager login'+(S?' for '+S.league.name:'')+':\nUsername: '+username+'\nTemporary password: '+temp+'\nYou’ll be asked to choose your own password when you sign in.';
+  openSheet('<h3>'+(isNew?'Login created':'Password reset')+'</h3><p class="muted small">Give these to '+esc(name)+' privately. The temporary password only works until they choose their own.</p>'+
+    '<div class="card"><div class="kv"><span class="muted">Username</span><b>'+esc(username)+'</b></div><div class="kv" style="border:0"><span class="muted">Temporary password</span><b style="font-family:monospace;font-size:16px">'+esc(temp)+'</b></div></div>'+
+    '<div class="btns"><button class="btn primary grow" id="crShare">Send privately…</button><button class="btn" id="crCopy">Copy</button></div>'+
+    '<button class="btn block ghost" style="margin-top:10px" id="crDone">Done</button>',function(el){
+    el.querySelector('#crShare').onclick=function(){ shareText('Your login', msg); };
+    el.querySelector('#crCopy').onclick=function(){ try{ if(NATIVE) AndroidBridge.copySecret(msg); else copyText(msg); }catch(e){ copyText(msg); } };
+    el.querySelector('#crDone').onclick=closeSheet;
+  });
+}
+function addExistingSheet(){
+  var sh=openSheet('<h3>Add an existing user</h3><input class="in search" id="aeQ" placeholder="Search by name or username"><div id="aeList"><div class="empty"><div class="spinner"></div></div></div>');
+  var mem=(session.doc&&session.doc.members)||{}, all=[];
+  function draw(){
+    var q=(sh.querySelector('#aeQ').value||'').toLowerCase();
+    var rows=all.filter(function(u){ return !mem[u.uid] && !u.disabled && u.role!=='superadmin' && (!q || (u.username||'').indexOf(q)>=0 || String(u.displayName||'').toLowerCase().indexOf(q)>=0); });
+    sh.querySelector('#aeList').innerHTML = rows.length ? '<div class="list">'+rows.slice(0,60).map(function(u){
+      return '<div class="item" data-ae="'+esc(u.uid)+'"><div class="avatar" style="background:#1e5a3c">'+esc(initials(u.displayName||u.username))+'</div><div class="grow"><b>'+esc(u.displayName)+'</b><div class="muted small">@'+esc(u.username)+'</div></div><span class="muted">Add</span></div>';
+    }).join('')+'</div>' : '<div class="card muted small">No one to add. Everyone is already in this league, or create a new login instead.</div>';
+  }
+  Cloud.api('users.list',{}).then(function(r){ all=r.users||[]; draw(); },function(e){ sh.querySelector('#aeList').innerHTML='<div class="card muted small">'+esc(apiError(e))+'</div>'; });
+  sh.querySelector('#aeQ').oninput=draw;
+  sh.addEventListener('click',function(e){
+    var it=e.target.closest('[data-ae]'); if(!it) return;
+    var u=all.filter(function(x){ return x.uid===it.dataset.ae; })[0]; if(!u) return;
+    openSheet('<h3>Add '+esc(u.displayName)+'?</h3>'+
+      '<label class="f"><span>Player in this league</span><select class="in" id="aePl">'+playerOptions('')+'</select></label>'+
+      (isSuper()?'<label class="f"><span>Access</span><select class="in" id="aeRole"><option value="member">Member: can view the league</option><option value="admin">Admin: can manage the league</option></select></label>':'<p class="muted small">They’ll be added as a member (view only).</p>')+
+      '<div class="btns"><button class="btn primary grow" id="aeGo">Add to league</button><button class="btn" id="aeNo">Cancel</button></div>',function(el){
+      el.querySelector('#aeNo').onclick=closeSheet;
+      el.querySelector('#aeGo').onclick=function(){
+        var btn=this; busy(btn,'Adding…');
+        Cloud.api('leagues.addMember',{leagueId:session.leagueId, uid:u.uid, role:isSuper()?val(el,'#aeRole'):'member', playerId:val(el,'#aePl')||null}).then(function(){
+          closeAllSheets(); toast(u.displayName+' added');
+        },function(e2){ unbusy(btn); toast(apiError(e2)); });
+      };
+    });
+  });
+}
+function personSheet(uid){
+  var p=leaguePeople().filter(function(x){ return x.uid===uid; })[0];
+  if(!p){ toast('This person no longer has access'); return; }
+  var me=session.user && session.user.uid===uid;
+  var canManage = !me && (isSuper() || p.role==='member');
+  openSheet('<div class="row" style="margin-bottom:10px"><div class="avatar" style="background:'+(p.role==='admin'?'#7c5a12':'#1e5a3c')+';width:46px;height:46px">'+esc(initials(p.name))+'</div><div class="grow"><h3 style="margin:0">'+esc(p.name)+'</h3><div class="muted small">@'+esc(p.username)+' · '+(p.role==='admin'?'League admin':'Member')+(me?' · you':'')+'</div></div></div>'+
+    '<label class="f"><span>Plays as</span><select class="in" id="psPl">'+playerOptions(p.playerId||'')+'</select></label>'+
+    '<div class="list">'+
+      (canManage?'<div class="item" id="psReset"><span>🔑</span><div class="grow">Reset password<div class="muted small">Gives a new temporary password and signs them out</div></div></div>':'')+
+      (isSuper()&&!me?'<div class="item" id="psRole"><span>⭐</span><div class="grow">'+(p.role==='admin'?'Make member (view only)':'Make league admin')+'</div></div>':'')+
+      (canManage?'<div class="item" id="psRemove"><span>🚪</span><div class="grow">Remove from this league<div class="muted small">Their login is kept</div></div></div>':'')+
+    '</div>'+(!canManage&&!me?'<p class="muted small">Only the super admin can change another admin.</p>':''),function(el){
+    el.querySelector('#psPl').onchange=function(){
+      Cloud.api('leagues.linkPlayer',{leagueId:session.leagueId, uid:uid, playerId:this.value||null}).then(function(){ toast('Saved'); },function(e){ toast(apiError(e)); });
+    };
+    var rs=el.querySelector('#psReset'); if(rs) rs.onclick=function(){
+      confirmSheet('Reset '+p.name+'’s password?','They’ll be signed out and need the new temporary password to sign in.','Reset password',function(){
+        Cloud.api('users.resetPassword',{uid:uid, leagueId:session.leagueId}).then(function(r){ closeAllSheets(); credentialsSheet(p.name, r.username, r.tempPassword, false); },function(e){ toast(apiError(e)); });
+      });
+    };
+    var ro=el.querySelector('#psRole'); if(ro) ro.onclick=function(){
+      var to=p.role==='admin'?'member':'admin';
+      confirmSheet(to==='admin'?'Make '+p.name+' a league admin?':'Make '+p.name+' a member?', to==='admin'?'Admins can change teams, players, fixtures and results, and create member logins for this league. They can’t make other admins.':'They’ll be able to view the league but not change it.', 'Confirm',function(){
+        Cloud.api('leagues.addMember',{leagueId:session.leagueId, uid:uid, role:to, playerId:p.playerId}).then(function(){ closeAllSheets(); toast('Updated'); },function(e){ toast(apiError(e)); });
+      });
+    };
+    var rm=el.querySelector('#psRemove'); if(rm) rm.onclick=function(){
+      confirmSheet('Remove '+p.name+' from '+S.league.name+'?','They won’t see this league any more. Their login and other leagues are not affected.','Remove',function(){
+        Cloud.api('leagues.removeMember',{leagueId:session.leagueId, uid:uid}).then(function(){ closeAllSheets(); toast('Removed'); },function(e){ toast(apiError(e)); });
+      },true);
+    };
+  });
+}
+function manageUsersSheet(){
+  var sh=openSheet('<h3>All users</h3><input class="in search" id="muQ" placeholder="Search by name or username"><div id="muList"><div class="empty"><div class="spinner"></div></div></div>'+
+    '<button class="btn block ghost" style="margin-top:10px" id="muNew">+ Create a login without a league</button>');
+  var all=[];
+  function draw(){
+    var q=(sh.querySelector('#muQ').value||'').toLowerCase();
+    var rows=all.filter(function(u){ return !q || (u.username||'').indexOf(q)>=0 || String(u.displayName||'').toLowerCase().indexOf(q)>=0; });
+    sh.querySelector('#muList').innerHTML='<div class="muted small" style="margin:0 2px 8px">'+all.length+' accounts</div><div class="list">'+rows.slice(0,100).map(function(u){
+      var tags=(u.role==='superadmin'?'<span class="badge live">Super admin</span> ':u.isAdmin?'<span class="badge live">Admin</span> ':'')+(u.disabled?'<span class="badge">Disabled</span> ':'')+(u.mustChangePassword?'<span class="badge">Temp password</span>':'');
+      return '<div class="item" data-mu="'+esc(u.uid)+'"><div class="avatar" style="background:'+(u.disabled?'#444':'#1e5a3c')+'">'+esc(initials(u.displayName||u.username))+'</div><div class="grow"><b>'+esc(u.displayName)+'</b> '+tags+'<div class="muted small">@'+esc(u.username)+' · '+((u.leagues||[]).length)+' league'+((u.leagues||[]).length===1?'':'s')+'</div></div><span class="muted">›</span></div>';
+    }).join('')+'</div>';
+  }
+  function reload(){ Cloud.api('users.list',{}).then(function(r){ all=r.users||[]; draw(); },function(e){ sh.querySelector('#muList').innerHTML='<div class="card muted small">'+esc(apiError(e))+'</div>'; }); }
+  reload();
+  sh.querySelector('#muQ').oninput=draw;
+  sh.querySelector('#muNew').onclick=function(){
+    openSheet('<h3>Create a login</h3><label class="f"><span>Full name</span><input class="in" id="mnName" maxlength="50"></label><label class="f"><span>Username</span><input class="in" id="mnUser" autocapitalize="none" spellcheck="false" maxlength="20"></label>'+
+      '<div class="btns"><button class="btn primary grow" id="mnGo">Create</button><button class="btn" id="mnNo">Cancel</button></div>',function(el){
+      el.querySelector('#mnName').oninput=function(){ el.querySelector('#mnUser').value=suggestUsername(this.value); };
+      el.querySelector('#mnNo').onclick=closeSheet;
+      el.querySelector('#mnGo').onclick=function(){
+        var name=val(el,'#mnName'), u=val(el,'#mnUser').toLowerCase(), btn=this;
+        if(!name || !USERNAME_RE.test(u)){ toast('Enter a name and a valid username'); return; }
+        busy(btn,'Creating…');
+        Cloud.api('users.create',{username:u, displayName:name}).then(function(r){ closeAllSheets(); credentialsSheet(name, r.username, r.tempPassword, true); },function(e){ unbusy(btn); toast(apiError(e)); });
+      };
+    });
+  };
+  sh.addEventListener('click',function(e){
+    var it=e.target.closest('[data-mu]'); if(!it) return;
+    var u=all.filter(function(x){ return x.uid===it.dataset.mu; })[0]; if(!u) return;
+    var me=session.user.uid===u.uid;
+    var names=(u.leagues||[]).map(function(id){ var l=(session.leagues||[]).filter(function(x){return x.id===id;})[0]; return l?l.name:'(league)'; });
+    openSheet('<h3>'+esc(u.displayName)+'</h3><div class="muted small" style="margin-bottom:10px">@'+esc(u.username)+(names.length?' · '+esc(names.join(', ')):' · no leagues')+'</div>'+
+      (me?'<p class="muted small">This is you.</p>':'<div class="list"><div class="item" id="uReset"><span>🔑</span><div class="grow">Reset password</div></div>'+
+      '<div class="item" id="uDis"><span>'+(u.disabled?'✅':'⛔')+'</span><div class="grow">'+(u.disabled?'Enable this login':'Disable this login')+'<div class="muted small">'+(u.disabled?'They can sign in again':'Signs them out and blocks sign-in')+'</div></div></div></div>'),function(el){
+      var r=el.querySelector('#uReset'); if(r) r.onclick=function(){
+        Cloud.api('users.resetPassword',{uid:u.uid}).then(function(x){ closeAllSheets(); credentialsSheet(u.displayName, x.username, x.tempPassword, false); },function(err){ toast(apiError(err)); });
+      };
+      var d=el.querySelector('#uDis'); if(d) d.onclick=function(){
+        Cloud.api('users.setDisabled',{uid:u.uid, disabled:!u.disabled}).then(function(){ closeSheet(); toast(u.disabled?'Login enabled':'Login disabled'); reload(); },function(err){ toast(apiError(err)); });
+      };
+    });
+  });
+}
+
+/* ---------- read-only match details (members) ---------- */
+function fixtureView(f){
+  var h=team(f.homeId), a=team(f.awayId), p=isPlayed(f);
+  function scorers(tid){ return Object.keys(f.goals||{}).map(function(id){ var m=member(id); return m&&m.teamId===tid ? esc(m.name)+(f.goals[id]>1?' ×'+f.goals[id]:'') : ''; }).filter(Boolean).join('<br>'); }
+  openSheet('<h3>Round '+f.round+'</h3><div class="scoreedit"><div class="side"><div class="nm">'+esc(h?h.name:'?')+'</div><b style="font-size:34px">'+(p?f.homeGoals:'–')+'</b><div class="muted small" style="margin-top:6px">'+(p?scorers(f.homeId):'')+'</div></div>'+
+    '<div class="side"><div class="nm">'+esc(a?a.name:'?')+'</div><b style="font-size:34px">'+(p?f.awayGoals:'–')+'</b><div class="muted small" style="margin-top:6px">'+(p?scorers(f.awayId):'')+'</div></div></div>'+
+    '<div class="card"><div class="kv"><span class="muted">Date</span><b>'+esc(fmtDate(f.date,true))+'</b></div>'+(f.time?'<div class="kv"><span class="muted">Kick-off</span><b>'+esc(f.time)+'</b></div>':'')+
+    (f.venue?'<div class="kv"><span class="muted">Venue</span><b>'+esc(f.venue)+'</b></div>':'')+'<div class="kv"'+(f.note?'':' style="border:0"')+'><span class="muted">Status</span><b>'+(p?'Full time':f.status==='postponed'?'Postponed':'Scheduled')+'</b></div>'+
+    (f.note?'<div class="kv" style="border:0"><span class="muted">Notes</span><b>'+esc(f.note)+'</b></div>':'')+'</div>'+
+    '<div class="btns"><button class="btn grow" id="fvShare">Share</button><button class="btn grow" id="fvClose">Close</button></div>',function(el){
+    el.querySelector('#fvShare').onclick=function(){ shareText('Match', fixtureLine(f,true)); };
+    el.querySelector('#fvClose').onclick=closeSheet;
+  });
+}
+
+/* ---------- Firebase adapter ---------- */
+function firebaseCloud(cfg){
+  var F=window.FirebaseSDK;
+  var app=F.initializeApp({apiKey:cfg.firebase.apiKey, authDomain:cfg.firebase.authDomain, projectId:cfg.firebase.projectId, appId:cfg.firebase.appId});
+  var auth=F.initializeAuth(app,{persistence:F.indexedDBLocalPersistence});
+  var db;
+  try{ db=F.initializeFirestore(app,{localCache:F.persistentLocalCache({tabManager:F.persistentSingleTabManager()})}); }
+  catch(e){ db=F.initializeFirestore(app,{}); }
+  var DELETE={__delete:true};
+  function emailOf(u){ return u+'@'+cfg.firebase.projectId+'.firebaseapp.com'; }
+  function conv(up){ var o={}; Object.keys(up).forEach(function(k){ o[k]=(up[k]===DELETE)?F.deleteField():up[k]; }); return o; }
+  function withId(s){ return s.exists() ? Object.assign({id:s.id}, s.data()) : null; }
+  var apiBase=String(cfg.apiUrl).replace(/\/+$/,'');
+  return {
+    DELETE:DELETE,
+    onAuth:function(cb){ return F.onAuthStateChanged(auth,function(u){ cb(u?{uid:u.uid}:null); }); },
+    signIn:function(username,pw){ return F.signInWithEmailAndPassword(auth, emailOf(username), pw); },
+    signOut:function(){
+      return F.signOut(auth).then(function(){ return F.terminate(db); }).then(function(){ return F.clearIndexedDbPersistence(db); })
+        .catch(function(){}).then(function(){ location.reload(); });
+    },
+    changePassword:function(current,next){
+      var u=auth.currentUser; if(!u) return Promise.reject({code:'auth/no-user'});
+      var first=current ? F.reauthenticateWithCredential(u, F.EmailAuthProvider.credential(u.email,current)) : Promise.resolve();
+      return first.then(function(){ return F.updatePassword(u,next); });
+    },
+    markPasswordChanged:function(uid){ return F.updateDoc(F.doc(db,'users',uid),{mustChangePassword:false, passwordChangedAt:F.serverTimestamp()}); },
+    watchProfile:function(uid,cb,err){ return F.onSnapshot(F.doc(db,'users',uid),function(s){ cb(s.exists()?s.data():null); },err); },
+    getLeague:function(id){ return F.getDoc(F.doc(db,'leagues',id)).then(withId); },
+    listAllLeagues:function(){ return F.getDocs(F.collection(db,'leagues')).then(function(q){ return q.docs.map(withId); }); },
+    watchLeague:function(id,cb,err){ return F.onSnapshot(F.doc(db,'leagues',id),function(s){ cb(withId(s)); },err); },
+    watchContacts:function(id,cb,err){ return F.onSnapshot(F.doc(db,'leagues',id,'private','contacts'),function(s){ cb(s.exists()?s.data():{}); },err); },
+    updateLeague:function(id,up){ var u=conv(up); u.updatedAt=F.serverTimestamp(); return F.updateDoc(F.doc(db,'leagues',id),u); },
+    updateContacts:function(id,up){ return F.setDoc(F.doc(db,'leagues',id,'private','contacts'), conv(up), {merge:true}); },
+    api:function(action,body,noAuth){
+      var u=auth.currentUser;
+      var tok=(noAuth||!u) ? Promise.resolve(null) : u.getIdToken();
+      return tok.then(function(t){
+        var h={'Content-Type':'application/json'}; if(t) h.Authorization='Bearer '+t;
+        return fetch(apiBase+'/v1/'+action,{method:'POST', headers:h, body:JSON.stringify(body||{}), credentials:'omit', cache:'no-store'});
+      }).then(function(r){
+        return r.json().catch(function(){ return {}; }).then(function(d){
+          if(!r.ok){ var e=new Error(d.message||d.error||('Error '+r.status)); e.code=d.error; e.status=r.status; throw e; }
+          return d;
+        });
+      });
+    }
+  };
 }
 
 /* ---------- helpers ---------- */
@@ -202,9 +788,9 @@ function emptyBox(icon,text,btn){ return '<div class="empty"><div class="big">'+
 var views = {};
 views.home = function(){
   var L=S.league, total=S.fixtures.length, played=S.fixtures.filter(isPlayed).length;
-  var h='<div class="card hero"><div class="row between"><div class="grow"><div class="name">'+esc(L.name)+'</div><div class="muted small">Season '+esc(L.season)+' · '+(L.format==='double'?'Home & away':'Single round-robin')+'</div></div>'+
-    '<button class="btn sm ghost" data-act="editLeague">Edit</button></div>'+
-    '<div class="stats"><div class="stat"><b>'+S.teams.length+'</b><span class="muted small">Teams</span></div><div class="stat"><b>'+S.members.length+'</b><span class="muted small">Members</span></div><div class="stat"><b>'+played+'/'+total+'</b><span class="muted small">Played</span></div></div>'+
+  var h='<div class="card hero"><div class="row between"><div class="grow"><div class="name">'+esc(L.name)+'</div><div class="muted small">Season '+esc(L.season)+' · '+(L.format==='double'?'Home & away':'Single round-robin')+' · '+esc(roleLabel())+'</div></div>'+
+    (canEdit()?'<button class="btn sm ghost" data-act="editLeague">Edit</button>':'')+'</div>'+
+    '<div class="stats"><div class="stat"><b>'+S.teams.length+'</b><span class="muted small">Teams</span></div><div class="stat"><b>'+S.members.length+'</b><span class="muted small">Players</span></div><div class="stat"><b>'+played+'/'+total+'</b><span class="muted small">Played</span></div></div>'+
     '<div class="progress"><i style="width:'+(total?Math.round(played/total*100):0)+'%"></i></div></div>';
   var steps=[
     {done:S.league.name!=='My Football League', label:'Name your league & set match days', act:'editLeague'},
@@ -212,7 +798,7 @@ views.home = function(){
     {done:S.members.length>0, label:'Add members to the teams', act:'addMember'},
     {done:S.fixtures.length>0, label:'Generate the match schedule', act:'generate'}
   ];
-  if(steps.some(function(s){return !s.done;})){
+  if(canEdit() && steps.some(function(s){return !s.done;})){
     h+='<h2>Get started</h2><div class="list steps">'+steps.map(function(s,i){ return '<div class="item" data-act="'+s.act+'"><div class="check '+(s.done?'done':'')+'">'+(s.done?'✓':i+1)+'</div><div class="grow">'+s.label+'</div><span class="muted">›</span></div>'; }).join('')+'</div>';
     if(!S.teams.length) h+='<button class="btn block ghost" data-act="demo">Load a demo league to explore</button>';
   }
@@ -224,6 +810,7 @@ views.home = function(){
     if(nextDay.length>6) h+='<button class="btn block ghost" data-act="tab" data-tab="fixtures">See all '+nextDay.length+' matches</button>';
   }
   var recent = S.fixtures.filter(isPlayed).sort(sortFix).reverse().slice(0,4);
+  if(!canEdit() && !S.fixtures.length) h+='<div class="card muted small">The league admins haven’t published the schedule yet. It will appear here automatically.</div>';
   if(recent.length) h+='<h2>Latest results</h2>'+recent.map(function(f){return matchCard(f,true);}).join('');
   var st=standings();
   if(st.length && st[0].P>0){
@@ -233,7 +820,7 @@ views.home = function(){
   return h;
 };
 views.teams = function(){
-  if(!S.teams.length) return emptyBox('🛡️','No teams yet. Add the teams taking part in your league.','<button class="btn primary" data-act="addTeam">Add team</button>');
+  if(!S.teams.length) return emptyBox('🛡️', canEdit()?'No teams yet. Add the teams taking part in your league.':'No teams have been added yet.', canEdit()?'<button class="btn primary" data-act="addTeam">Add team</button>':'');
   var h='<div class="muted small" style="margin:0 2px 10px">'+S.teams.length+' teams · tap a team to manage its members and see its schedule</div><div class="list">';
   S.teams.slice().sort(function(a,b){return a.name.localeCompare(b.name);}).forEach(function(t){
     var mc=teamMembers(t.id).length, r=teamRecord(t.id);
@@ -246,10 +833,10 @@ views.team = function(){
   var r=teamRecord(t.id), mem=teamMembers(t.id);
   var fx=S.fixtures.filter(function(f){return f.homeId===t.id||f.awayId===t.id;}).sort(sortFix);
   var up=fx.filter(function(f){return !isPlayed(f);}), done=fx.filter(isPlayed);
-  var h='<div class="card hero"><div class="row">'+avatar(t,52)+'<div class="grow"><div class="name">'+esc(t.name)+'</div><div class="muted small">'+(S.fixtures.length?'Position '+position(t.id)+' · '+r.Pts+' pts':'No schedule yet')+'</div></div><button class="btn sm ghost" data-act="editTeam" data-id="'+t.id+'">Edit</button></div>'+
+  var h='<div class="card hero"><div class="row">'+avatar(t,52)+'<div class="grow"><div class="name">'+esc(t.name)+'</div><div class="muted small">'+(S.fixtures.length?'Position '+position(t.id)+' · '+r.Pts+' pts':'No schedule yet')+'</div></div>'+(canEdit()?'<button class="btn sm ghost" data-act="editTeam" data-id="'+t.id+'">Edit</button>':'')+'</div>'+
     '<div class="rec" style="margin-top:12px"><span><b>'+r.P+'</b><i class="muted small">Played</i></span><span><b>'+r.W+'</b><i class="muted small">Won</i></span><span><b>'+r.D+'</b><i class="muted small">Drawn</i></span><span><b>'+r.L+'</b><i class="muted small">Lost</i></span><span><b>'+(r.GD>0?'+':'')+r.GD+'</b><i class="muted small">GD</i></span></div></div>';
-  h+='<div class="row between"><h2>Members ('+mem.length+')</h2><button class="btn sm" data-act="addMember" data-team="'+t.id+'">+ Add</button></div>';
-  h+= mem.length ? '<div class="list">'+mem.map(memberRow).join('')+'</div>' : '<div class="card muted small">No members yet. Add players, captain and coach.</div>';
+  h+='<div class="row between"><h2>Players ('+mem.length+')</h2>'+(canEdit()?'<button class="btn sm" data-act="addMember" data-team="'+t.id+'">+ Add</button>':'')+'</div>';
+  h+= mem.length ? '<div class="list">'+mem.map(memberRow).join('')+'</div>' : '<div class="card muted small">'+(canEdit()?'No players yet. Add players, captain and coach.':'No players listed yet.')+'</div>';
   h+='<div class="row between"><h2>Schedule ('+up.length+' upcoming)</h2>'+(fx.length?'<button class="btn sm" data-act="shareTeam" data-id="'+t.id+'">Share</button>':'')+'</div>';
   h+= up.length ? up.map(function(f){return matchCard(f,true);}).join('') : '<div class="card muted small">'+(fx.length?'All matches played.':'No matches scheduled yet. Generate the schedule from the Schedule tab.')+'</div>';
   var bye=S.byes.filter(function(b){return b.teamId===t.id;});
@@ -267,16 +854,22 @@ views.member = function(){
   var t=team(m.teamId), goals=0, apps=0;
   S.fixtures.forEach(function(f){ if(isPlayed(f)){ if(f.goals&&f.goals[m.id]) goals+=+f.goals[m.id]; if(f.homeId===m.teamId||f.awayId===m.teamId) apps++; } });
   var up=S.fixtures.filter(function(f){return !isPlayed(f)&&(f.homeId===m.teamId||f.awayId===m.teamId);}).sort(sortFix);
-  var h='<div class="card hero"><div class="row"><div class="num" style="width:52px;height:52px;font-size:20px;border-radius:14px;background:'+esc(t?t.color:'#333')+'">'+esc(m.number||'–')+'</div><div class="grow"><div class="name">'+esc(m.name)+'</div><div class="muted small">'+esc(m.role||'Player')+' · '+esc(m.position||'')+'</div></div><button class="btn sm ghost" data-act="editMember" data-id="'+m.id+'">Edit</button></div></div>';
+  var h='<div class="card hero"><div class="row"><div class="num" style="width:52px;height:52px;font-size:20px;border-radius:14px;background:'+esc(t?t.color:'#333')+'">'+esc(m.number||'–')+'</div><div class="grow"><div class="name">'+esc(m.name)+'</div><div class="muted small">'+esc(m.role||'Player')+' · '+esc(m.position||'')+'</div></div>'+(canEdit()?'<button class="btn sm ghost" data-act="editMember" data-id="'+m.id+'">Edit</button>':'')+'</div></div>';
   h+='<div class="card"><div class="kv"><span class="muted">Team</span><b data-act="openTeam" data-id="'+(t?t.id:'')+'" style="cursor:pointer">'+esc(t?t.name:'No team')+' ›</b></div>'+
     (m.phone?'<div class="kv"><span class="muted">Phone</span><a class="tel" href="tel:'+esc(m.phone.replace(/[^0-9+]/g,''))+'">'+esc(m.phone)+'</a></div>':'')+
     '<div class="kv"><span class="muted">Team matches played</span><b>'+apps+'</b></div><div class="kv" style="border:0"><span class="muted">Goals</span><b>'+goals+'</b></div></div>';
+  if(canEdit()){
+    var acct=accountForPlayer(m.id);
+    h+= acct ? '<div class="card row" data-act="openPerson" data-uid="'+esc(acct.uid)+'" style="cursor:pointer"><span>🔑</span><div class="grow"><b>Has a login</b><div class="muted small">@'+esc(acct.username)+' · '+(acct.role==='admin'?'League admin':'Member')+'</div></div><span class="muted">›</span></div>'
+             : '<button class="btn block ghost" data-act="createLogin" data-player="'+esc(m.id)+'">Create a login for '+esc(m.name.split(' ')[0])+'</button>';
+  }
   h+='<div class="row between"><h2>'+esc(m.name.split(' ')[0])+'’s schedule</h2>'+(up.length?'<button class="btn sm" data-act="shareMember" data-id="'+m.id+'">Share</button>':'')+'</div>';
   h+= up.length? up.map(function(f){return matchCard(f,true);}).join('') : '<div class="card muted small">No upcoming matches for this member’s team.</div>';
   return h;
 };
 views.fixtures = function(){
   if(!S.fixtures.length){
+    if(!canEdit()) return emptyBox('📅','No matches scheduled yet. They will appear here once an admin publishes the schedule.');
     if(S.teams.length<2) return emptyBox('📅','Add at least 2 teams, then generate the season schedule.','<button class="btn primary" data-act="addTeam">Add team</button>');
     return emptyBox('📅','Ready to build the schedule for '+S.teams.length+' teams.','<button class="btn primary" data-act="generate">Generate schedule</button>');
   }
@@ -307,7 +900,7 @@ views.fixtures = function(){
     }
     h+=matchCard(f,false);
   });
-  h+='<div style="margin:18px 0 6px" class="btns"><button class="btn ghost" data-act="generate">Regenerate schedule</button><button class="btn ghost" data-act="addFixture">+ Add a match</button></div>';
+  if(canEdit()) h+='<div style="margin:18px 0 6px" class="btns"><button class="btn ghost" data-act="generate">Regenerate schedule</button><button class="btn ghost" data-act="addFixture">+ Add a match</button></div>';
   return h;
 };
 views.table = function(){
@@ -330,16 +923,19 @@ views.more = function(){
     : '<div class="card muted small">Goal scorers appear here once you record them in match results.</div>';
   var played=S.fixtures.filter(isPlayed), goals=played.reduce(function(s,f){return s+(+f.homeGoals)+(+f.awayGoals);},0);
   h+='<div class="stats"><div class="stat"><b>'+played.length+'</b><span class="muted small">Matches played</span></div><div class="stat"><b>'+goals+'</b><span class="muted small">Goals</span></div><div class="stat"><b>'+(played.length?(goals/played.length).toFixed(1):'0')+'</b><span class="muted small">Goals / match</span></div></div>';
-  h+='<h2>League & data</h2><div class="list">'+
-    '<div class="item" data-act="editLeague"><span>⚙️</span><div class="grow">League settings<div class="muted small">Name, match days, times, venues, points</div></div><span class="muted">›</span></div>'+
-    '<div class="item" data-act="exportData"><span>💾</span><div class="grow">Back up data<div class="muted small">Password-encrypted backup file</div></div><span class="muted">›</span></div>'+
-    '<div class="item" data-act="importData"><span>📥</span><div class="grow">Restore backup<div class="muted small">Load a backup file</div></div><span class="muted">›</span></div>'+
-    '<div class="item" data-act="reset"><span>🗑️</span><div class="grow">Start a new league<div class="muted small">Erase everything on this device</div></div><span class="muted">›</span></div></div>'+
-    securitySection();
-  h+='<div class="row between"><h2>All members ('+S.members.length+')</h2><button class="btn sm" data-act="addMember">+ Add</button></div>';
-  h+='<input class="in search" id="memberSearch" placeholder="Search a member to see their schedule" value="'+esc(memberQuery)+'">';
+  if(canEdit()) h+=accessSection();
+  if(canEdit()){
+    h+='<h2>League & data</h2><div class="list">'+
+      '<div class="item" data-act="editLeague"><span>⚙️</span><div class="grow">League settings<div class="muted small">Name, match days, times, venues, points</div></div><span class="muted">›</span></div>'+
+      '<div class="item" data-act="exportData"><span>💾</span><div class="grow">Back up this league<div class="muted small">Password-encrypted backup file</div></div><span class="muted">›</span></div>'+
+      (isSuper()?'<div class="item" data-act="importData"><span>📥</span><div class="grow">Restore a backup into this league<div class="muted small">Replaces this league’s teams, players and matches</div></div><span class="muted">›</span></div>'+
+        '<div class="item" data-act="deleteLeague"><span>🗑️</span><div class="grow">Delete this league<div class="muted small">Removes it for everyone</div></div><span class="muted">›</span></div>':'')+
+      '</div>';
+  }
+  h+='<div class="row between"><h2>All players ('+S.members.length+')</h2>'+(canEdit()?'<button class="btn sm" data-act="addMember">+ Add</button>':'')+'</div>';
+  h+='<input class="in search" id="memberSearch" placeholder="Search a player to see their schedule" value="'+esc(memberQuery)+'">';
   h+='<div class="list" id="memberList">'+memberListHTML()+'</div>';
-  h+='<div class="muted small" style="text-align:center;margin:18px 0">KickOff Manager 1.1 · your data stays on this device</div>';
+  h+='<div class="muted small" style="text-align:center;margin:18px 0">KickOff Manager 2.0 · signed in as @'+esc(session.profile?session.profile.username:'')+'</div>';
   return h;
 };
 
@@ -348,15 +944,20 @@ function memberListHTML(){
   var ms=S.members.filter(function(m){ return !q || m.name.toLowerCase().indexOf(q)>=0 || tname(m.teamId).toLowerCase().indexOf(q)>=0; }).sort(function(a,b){return a.name.localeCompare(b.name);});
   return ms.length ? ms.slice(0,80).map(memberRow).join('') + (ms.length>80?'<div class="muted small">Showing 80 of '+ms.length+'. Refine the search.</div>':'') : '<div class="card muted small">No members found.</div>';
 }
-var TITLES={home:'KickOff Manager',teams:'Teams',fixtures:'Schedule',table:'League table',more:'Stats & members',team:'Team',member:'Member'};
+var TITLES={home:'KickOff Manager',teams:'Teams',fixtures:'Schedule',table:'League table',more:'Stats & access',team:'Team',member:'Player'};
 function render(){
+  var inApp = session.state==='ready' && !!S;
+  document.body.classList.toggle('auth', !inApp);
+  renderTopActions();
+  if(!inApp){ renderScreen(); return; }
   $('#main').innerHTML = views[view]();
   var tabView = {team:'teams',member:navStack.length?navStack[navStack.length-1].v:'more'}[view] || view;
   if(tabView==='team') tabView='teams';
   document.querySelectorAll('nav.tabs button').forEach(function(b){ b.classList.toggle('on', b.dataset.tab===tabView); });
-  $('#title').textContent = view==='team'&&team(param) ? team(param).name : view==='member'&&member(param) ? member(param).name : TITLES[view];
+  $('#title').textContent = view==='team'&&team(param) ? team(param).name : view==='member'&&member(param) ? member(param).name : view==='home' ? S.league.name : TITLES[view];
+  $('#title').classList.toggle('switch', view==='home');
   $('#backBtn').classList.toggle('show', navStack.length>0);
-  var fab=$('#fab'); fab.classList.toggle('hidden', !(view==='teams'||view==='team'||(view==='fixtures'&&S.fixtures.length)));
+  var fab=$('#fab'); fab.classList.toggle('hidden', !canEdit() || !(view==='teams'||view==='team'||(view==='fixtures'&&S.fixtures.length)));
   fab.dataset.act = view==='teams' ? 'addTeam' : view==='team' ? 'addMember' : 'addFixture';
   fab.dataset.team = view==='team' ? param : '';
   var ft=$('#fixTeam'); if(ft) ft.onchange=function(){ fixTeam=this.value; render(); };
@@ -373,7 +974,7 @@ function openSheet(html,mount){
   if(mount) mount(bd.querySelector('.sheet'));
   return bd.querySelector('.sheet');
 }
-function closeSheet(){ var s=sheets.pop(); if(s) s.remove(); }
+function closeSheet(){ var s=sheets.pop(); if(s) s.remove(); if(!sheets.length && pendingRender){ pendingRender=false; render(); } }
 function closeAllSheets(){ while(sheets.length) closeSheet(); }
 function confirmSheet(title,text,okLabel,onOk,danger){
   openSheet('<h3>'+esc(title)+'</h3><p class="muted">'+text+'</p><div class="btns"><button class="btn '+(danger?'danger':'primary')+' grow" id="cOk">'+esc(okLabel)+'</button><button class="btn grow" id="cNo">Cancel</button></div>',function(el){
@@ -647,8 +1248,9 @@ window.onBackupPicked=function(text){
   if(typeof text!=='string' || text.length>MAX_BACKUP_CHARS){ toast('That file is too large'); return; }
   ta.value=text; toast('File loaded. Enter its password and tap Restore.');
 };
-function importData(){
-  openSheet('<h3>Restore backup</h3><p class="muted small">This replaces all data on this device with the backup.</p>'+
+function importData(mode){
+  var asNew = mode==='newLeague';
+  openSheet('<h3>'+(asNew?'Import a backup as a new league':'Restore backup')+'</h3><p class="muted small">'+(asNew?'Creates a new league in the cloud from a KickOff backup file, for example one from the offline version of the app.':'This replaces this league’s teams, players and matches with the backup.')+'</p>'+
     (NATIVE ? '<button class="btn block" id="iPick" style="margin-bottom:10px">Choose backup file</button>'
             : '<input type="file" id="iFile" accept=".json,application/json,text/plain" class="in" style="margin-bottom:10px">')+
     '<textarea class="in" id="iText" rows="4" placeholder="…or paste the backup text here" spellcheck="false" autocomplete="off"></textarea>'+
@@ -666,7 +1268,8 @@ function importData(){
       var obj; try{ obj=JSON.parse(txt); }catch(e){ toast('That does not look like a KickOff backup'); return; }
       function finish(data){
         var clean; try{ clean=sanitizeState(data); }catch(e){ toast('That does not look like a KickOff backup'); return; }
-        function apply(){ S=clean; save(); closeAllSheets(); go('home'); toast('Backup restored: '+S.teams.length+' teams, '+S.members.length+' members'); }
+        if(asNew){ closeAllSheets(); createLeagueFromBackup(clean); return; }
+        function apply(){ clean.league.name=S.league.name; clean.league.season=S.league.season; S=clean; save(); closeAllSheets(); go('home'); toast('Backup restored: '+S.teams.length+' teams, '+S.members.length+' players'); }
         if(S.teams.length) confirmSheet('Replace current data?','Your current '+S.teams.length+' teams and '+S.fixtures.length+' matches will be replaced by the backup ('+clean.teams.length+' teams, '+clean.fixtures.length+' matches).','Replace',apply,true);
         else apply();
       }
@@ -698,13 +1301,15 @@ function securitySection(){
        '<label class="item"><span>🙈</span><div class="grow">Screen privacy<div class="muted small">Block screenshots and hide the app’s content in recent apps</div></div>'+
        '<input type="checkbox" id="secScreen" '+(sec.screenProtect?'checked':'')+' style="width:22px;height:22px;accent-color:#c6f432"></label>';
   }
-  h+='<div class="item" data-act="privacyInfo"><span>🛡️</span><div class="grow">How your data is protected<div class="muted small">Stored only on this phone, encrypted, never sent anywhere</div></div><span class="muted">›</span></div></div>';
+  h+='<div class="item" data-act="privacyInfo"><span>🛡️</span><div class="grow">How your data is protected<div class="muted small">Who can see your league, and how it’s protected</div></div><span class="muted">›</span></div></div>';
   return h;
 }
 function privacyInfo(){
   var items = NATIVE ? [
-    ['Stays on your phone','The app has no internet permission, so it cannot send your data anywhere. There are no accounts, ads, analytics or trackers.'],
-    ['Encrypted storage','League data is encrypted with AES-256 using a key locked inside your phone’s secure keystore. Other apps cannot read it.'],
+    ['Where your data lives','League data is stored in your league’s Firebase project and synced over encrypted connections. The app can only contact Firebase and your league’s own server, and has no ads, analytics or trackers.'],
+    ['Who can see what','Only people added to a league can see it. Only league admins can change it, and only they can see phone numbers. These rules are enforced on the server, not just in the app.'],
+    ['Logins','Accounts are created by admins with a temporary password that must be replaced at first sign-in. Too many wrong passwords trigger a temporary block.'],
+    ['On this phone','Signing out removes the league data cached on this phone. Other apps cannot read the app’s storage.'],
     ['No automatic cloud copies','Android backup and phone-to-phone transfer are switched off for this app, so data is never copied out without you.'],
     ['Encrypted backups','Backup files you create are encrypted with your password.'],
     ['Private keyboard','The keyboard is asked not to learn the names and numbers you type.'],
@@ -731,8 +1336,9 @@ document.addEventListener('change',function(e){
 });
 
 function loadDemo(){
+  var keepName=S?S.league.name:'Sunday Super League', keepSeason=S?S.league.season:'';
   S=blankState();
-  S.league.name='Sunday Super League'; S.league.startDate=addDays(todayISO(),-14); S.league.venues=['City Turf','Park Ground']; S.league.times=['08:00','10:00'];
+  S.league.name=keepName; S.league.season=keepSeason||S.league.season; S.league.startDate=addDays(todayISO(),-14); S.league.venues=['City Turf','Park Ground']; S.league.times=['08:00','10:00'];
   var teams=[['Riverside FC','#1d4ed8'],['Northside United','#e63946'],['Lakeview Rovers','#10b981'],['Hilltop Athletic','#f59e0b'],['Old Town Wanderers','#8b5cf6'],['Harbour City','#0ea5e9']];
   var first=['Arjun','Rahul','Vikram','Kiran','Sameer','Aditya','Rohan','Nikhil','Farhan','Joel','Manoj','Dev'], last=['Sharma','Nair','Khan','Das','Reddy','Iyer','Singh','Menon','Patel','Fernandes','Rao','Bose'];
   var pos=['Goalkeeper','Defender','Defender','Defender','Midfielder','Midfielder','Midfielder','Forward','Forward'];
@@ -758,16 +1364,16 @@ function loadDemo(){
 /* ---------- actions ---------- */
 var actions={
   tab:function(d){ go(d.tab); },
-  editLeague:function(){ leagueForm(false); },
-  generate:function(){ if(S.teams.length<2){ toast('Add at least 2 teams first'); teamForm(); return; } leagueForm(true); },
-  addTeam:function(){ teamForm(); },
-  editTeam:function(d){ teamForm(team(d.id)); },
+  editLeague:function(){ if(needEdit()) leagueForm(false); },
+  generate:function(){ if(!needEdit()) return; if(S.teams.length<2){ toast('Add at least 2 teams first'); teamForm(); return; } leagueForm(true); },
+  addTeam:function(){ if(needEdit()) teamForm(); },
+  editTeam:function(d){ if(needEdit()) teamForm(team(d.id)); },
   openTeam:function(d){ if(team(d.id)) go('team',d.id,true); },
-  addMember:function(d){ memberForm(null,d.team||null); },
-  editMember:function(d){ memberForm(member(d.id)); },
+  addMember:function(d){ if(needEdit()) memberForm(null,d.team||null); },
+  editMember:function(d){ if(needEdit()) memberForm(member(d.id)); },
   openMember:function(d){ if(member(d.id)) go('member',d.id,true); },
-  openFixture:function(d){ var f=fixture(d.id); if(f) fixtureForm(f); },
-  addFixture:function(){ fixtureForm(null); },
+  openFixture:function(d){ var f=fixture(d.id); if(!f) return; if(canEdit()) fixtureForm(f); else fixtureView(f); },
+  addFixture:function(){ if(needEdit()) fixtureForm(null); },
   round:function(d){ fixRound=d.r; render(); },
   shareFixtures:function(){
     var list=S.fixtures.filter(function(f){ return (fixTeam==='all'||f.homeId===fixTeam||f.awayId===fixTeam) && (fixRound==='all'||(fixRound==='next'?!isPlayed(f):f.round===+fixRound)); });
@@ -776,9 +1382,24 @@ var actions={
   shareTeam:function(d){ var list=S.fixtures.filter(function(f){return f.homeId===d.id||f.awayId===d.id;}); shareText('Schedule', scheduleText(list,'Schedule for '+tname(d.id))); },
   shareMember:function(d){ var m=member(d.id); var list=S.fixtures.filter(function(f){return !isPlayed(f)&&(f.homeId===m.teamId||f.awayId===m.teamId);}); shareText('Schedule', scheduleText(list,'Upcoming matches for '+m.name+' ('+tname(m.teamId)+')')); },
   shareTable:function(){ var st=standings(); shareText('Table','🏆 '+S.league.name+' – Table\n\n'+st.map(function(r,i){return (i+1)+'. '+r.team.name+' – '+r.Pts+' pts (P'+r.P+' W'+r.W+' D'+r.D+' L'+r.L+', GD '+(r.GD>0?'+':'')+r.GD+')';}).join('\n')); },
-  exportData:exportData, importData:importData, privacyInfo:privacyInfo,
-  demo:function(){ loadDemo(); },
-  reset:function(){ confirmSheet('Start a new league?','All teams, members, matches and results on this device will be erased. Make a backup first if you want to keep them.','Erase everything',function(){ S=blankState(); save(); go('home'); toast('New league started'); },true); }
+  exportData:function(){ if(needEdit()) exportData(); },
+  importData:function(){ if(isSuper()) importData('replace'); },
+  importAsLeague:function(){ if(isSuper()) importData('newLeague'); },
+  privacyInfo:privacyInfo,
+  demo:function(){ if(needEdit()) loadDemo(); },
+  account:function(){ accountSheet(); },
+  switchLeague:function(){ if(session.state==='ready') leagueSwitcher(); },
+  pickLeague:function(d){ closeAllSheets(); openLeague(d.id); },
+  newLeague:function(){ if(isSuper()) newLeagueSheet(); },
+  deleteLeague:function(){ if(isSuper()) deleteLeagueSheet(); },
+  manageUsers:function(){ if(isSuper()) manageUsersSheet(); },
+  createLogin:function(d){ if(needEdit()) createLoginSheet({playerId:d.player||null}); },
+  addExisting:function(){ if(needEdit()) addExistingSheet(); },
+  openPerson:function(d){ if(canEdit()) personSheet(d.uid); },
+  changePassword:function(){ changePasswordSheet(); },
+  signOut:function(){ confirmSheet('Sign out?','You’ll need your username and password to sign in again.','Sign out',function(){ signOutNow(); }); },
+  setupSuper:function(){ setupSheet(); },
+  retry:function(){ location.reload(); }
 };
 document.addEventListener('click',function(e){
   var tab=e.target.closest('nav.tabs button'); if(tab){ go(tab.dataset.tab); return; }
@@ -788,5 +1409,5 @@ document.addEventListener('click',function(e){
 $('#backBtn').onclick=function(){ window.appBack(); };
 window.addEventListener('keydown',function(e){ if(e.key==='Escape') window.appBack(); });
 
-load(); render();
+boot();
 })();

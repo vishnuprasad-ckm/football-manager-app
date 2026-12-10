@@ -1,0 +1,66 @@
+rules_version = '2';
+
+// KickOff Manager – Firestore security rules.
+// Paste into Firebase console › Firestore Database › Rules, then Publish.
+//
+// Roles
+//   super admin  users/{uid}.role == "superadmin"   – everything
+//   league admin leagues/{id}.members[uid].role == "admin"  – edit that league's teams, players, fixtures
+//   member       leagues/{id}.members[uid].role == "member" – read that league only
+// Accounts, league membership and roles are changed ONLY by the Cloudflare Worker
+// (service account), never directly by the app.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function myProfilePath() { return /databases/$(database)/documents/users/$(request.auth.uid); }
+    function active() { return signedIn() && exists(myProfilePath()) && get(myProfilePath()).data.disabled != true; }
+    function isSuper() { return active() && get(myProfilePath()).data.role == 'superadmin'; }
+    function memberOf(lg) { return active() && lg.members is map && (request.auth.uid in lg.members); }
+    function adminOf(lg) { return memberOf(lg) && lg.members[request.auth.uid].role == 'admin'; }
+
+    // League documents must keep their shape; sizes keep a single league under Firestore's 1 MiB limit.
+    function validLeague(d) {
+      return d.name is string && d.name.size() > 0 && d.name.size() <= 50
+        && d.season is string && d.season.size() <= 20
+        && d.settings is map && d.teams is map && d.players is map && d.fixtures is map && d.byes is list
+        && d.teams.size() <= 300 && d.players.size() <= 5000 && d.fixtures.size() <= 5000 && d.byes.size() <= 5000;
+    }
+
+    match /users/{uid} {
+      allow get: if signedIn() && (request.auth.uid == uid || isSuper());
+      allow list: if isSuper();
+      // The only thing people may change themselves: "I have replaced my temporary password".
+      allow update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['mustChangePassword', 'passwordChangedAt'])
+        && request.resource.data.mustChangePassword == false;
+      allow create, delete: if false;
+    }
+
+    match /usernames/{name} { allow read, write: if false; }
+
+    match /audit/{id} {
+      allow read: if isSuper();
+      allow write: if false;
+    }
+
+    match /leagues/{leagueId} {
+      allow get: if isSuper() || memberOf(resource.data);
+      allow list: if isSuper();
+      allow create, delete: if false;   // via the Worker
+      allow update: if (isSuper() || adminOf(resource.data))
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['members', 'createdBy', 'createdAt'])
+        && validLeague(request.resource.data);
+
+      // Phone numbers: league admins and the super admin only.
+      match /private/{docId} {
+        allow read, write: if docId == 'contacts'
+          && (isSuper() || adminOf(get(/databases/$(database)/documents/leagues/$(leagueId)).data));
+      }
+    }
+
+    // Everything else is closed.
+    match /{document=**} { allow read, write: if false; }
+  }
+}
