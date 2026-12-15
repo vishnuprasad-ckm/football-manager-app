@@ -676,7 +676,30 @@ async function uploadRelease(request, env) {
   const meta = { versionCode, versionName, size: bytes.length, sha256, publishedAt: new Date().toISOString(), previous: old ? old.versionCode : null };
   await env.APP_RELEASES.put('meta', JSON.stringify(meta));
   if (old && old.previous) await env.APP_RELEASES.delete('apk:' + old.previous);   // keep only the current and the previous APK
-  return { ok: true, versionCode, versionName, sha256, size: bytes.length };
+  const notified = await announceUpdate(env, versionCode, versionName);
+  return { ok: true, versionCode, versionName, sha256, size: bytes.length, notified };
+}
+
+/** One push to every installed app (FCM topic "app-updates"). Phones that already have this
+ *  version ignore it. A failure here never undoes the release: the in-app banner still works. */
+const UPDATE_TOPIC = 'app-updates';
+async function announceUpdate(env, versionCode, versionName) {
+  if (!env.SERVICE_ACCOUNT || !env.FIREBASE_PROJECT_ID) return false;
+  try {
+    const r = await google(env, 'https://fcm.googleapis.com/v1/projects/' + env.FIREBASE_PROJECT_ID + '/messages:send', {
+      message: {
+        topic: UPDATE_TOPIC,
+        data: { kind: 'update', versionCode: String(versionCode), versionName,
+          title: 'Update available', body: 'KickOff Manager ' + versionName + ' is ready. Tap to update.' },
+        android: { priority: 'NORMAL', ttl: '604800s', collapse_key: 'app-update' },
+      },
+    });
+    if (!r.ok) console.error('update push error', r.status, JSON.stringify((r.data && r.data.error) || {}).slice(0, 200));
+    return r.ok;
+  } catch (e) {
+    console.error('update push error', String(e && e.message || e).slice(0, 200));
+    return false;
+  }
 }
 
 /** HMAC signature for a download link, keyed from RELEASE_UPLOAD_KEY (never sent to the app). */

@@ -35,10 +35,39 @@ public class PushService extends FirebaseMessagingService {
         if (a != null) a.pushTokenChanged(token);
     }
 
+    /** "Update available": shown only if this phone has an older version than the one published. */
+    private void showUpdate(Map<String, String> d) {
+        String code = d.get("versionCode"), name = d.get("versionName");
+        if (code == null || name == null || !code.matches("^[0-9]{1,10}$") || !name.matches("^[0-9A-Za-z.\\- ]{1,40}$")) return;
+        long published = Long.parseLong(code);
+        if (published <= MainActivity.installedVersionCode(this)) return;   // already up to date
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) return;
+        Intent open = new Intent(this, MainActivity.class)
+                .setAction("com.kickoff.manager.OPEN_UPDATE")
+                .putExtra(MainActivity.EXTRA_OPEN_UPDATE, true)
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        PendingIntent tap = PendingIntent.getActivity(this, 7001, open, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Notification n = new Notification.Builder(this, "updates")
+                .setSmallIcon(R.drawable.ic_stat_ball)
+                .setColor(0xFFC6F432)
+                .setContentTitle("Update available")
+                .setContentText("KickOff Manager " + name + " is ready. Tap to update.")
+                .setAutoCancel(true)
+                .setContentIntent(tap)
+                .setOnlyAlertOnce(true)
+                .build();
+        NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm != null) {
+            try { nm.notify(7001, n); } catch (SecurityException ignored) { }
+        }
+    }
+
     @Override
     public void onMessageReceived(RemoteMessage message) {
         Map<String, String> d = message.getData();
         if (d == null) return;
+        if ("update".equals(d.get("kind"))) { showUpdate(d); return; }
         String kind = d.get("kind"), leagueId = d.get("leagueId"), messageId = d.get("messageId");
         String title = d.get("title"), body = d.get("body");
         if (kind == null || leagueId == null || messageId == null || title == null || body == null) return;

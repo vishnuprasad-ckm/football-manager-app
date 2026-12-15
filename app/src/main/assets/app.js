@@ -230,6 +230,7 @@ function onAuthChanged(user){
   }, function(){ session.state='noprofile'; render(); });
 }
 function enterLeagues(){
+  if(openUpdateNext || takeOpenUpdate()){ openUpdateNext=false; setTimeout(showUpdateFromNotification, 1200); }
   var ids=session.profile.leagues||[], last=null, want=takeOpenLeague()||openChatFor;
   if(want && (ids.indexOf(want)>=0 || isSuper())){ openChatFor=want; openLeague(want); return; }
   openChatFor=null;
@@ -273,6 +274,15 @@ function checkForUpdate(manual){
     return updateInfo;
   },function(e){ if(manual) toast(apiError(e)); return null; });
 }
+// The "Update available" notification was tapped: show the update screen (after sign-in if needed).
+var openUpdateNext=false;
+function takeOpenUpdate(){ try{ return !!(NATIVE && AndroidBridge.consumeOpenUpdate && AndroidBridge.consumeOpenUpdate()); }catch(e){ return false; } }
+function showUpdateFromNotification(){
+  if(!session.profile || session.profile.mustChangePassword){ openUpdateNext=true; return; }
+  openUpdateNext=false; closeAllSheets();
+  checkForUpdate(false).then(function(u){ if(u) installUpdateSheet(); else toast('You have the latest version ('+appVersion()+')'); });
+}
+window.onOpenUpdate=function(){ if(takeOpenUpdate()) showUpdateFromNotification(); };
 function updateBanner(){
   if(!updateInfo) return '';
   return '<div class="card row" style="border:1px solid var(--accent)"><span style="font-size:22px">⬆️</span><div class="grow"><b>Update available</b><div class="muted small">Version '+esc(updateInfo.versionName)+' · '+mb(updateInfo.size)+'</div></div><button class="btn primary sm" data-act="installUpdate">Update</button></div>';
@@ -316,7 +326,7 @@ function renderScreen(){
   } else if(st==='config'){
     h=screenBox('<div class="logo">⚙️</div><h2 class="authh">Almost there</h2><p class="muted">This copy of the app isn’t connected to your Firebase project yet. Fill in <b>app/src/main/assets/config.json</b> and rebuild. The steps are in <b>firebase/SETUP.md</b>.</p>');
   } else if(st==='login'){
-    h=screenBox('<div class="logo">⚽</div><h2 class="authh">KickOff Manager</h2><p class="muted">Sign in with the username and password your league admin gave you.</p>'+
+    h=screenBox('<img class="logo" src="logo.webp" alt=""><h2 class="authh">KickOff Manager</h2><p class="muted">Sign in with the username and password your league admin gave you.</p>'+
       '<form id="loginForm" novalidate><label class="f"><span>Username</span><input class="in" id="lgUser" autocapitalize="none" autocomplete="username" spellcheck="false" maxlength="20"></label>'+
       '<label class="f"><span>Password</span><input class="in" id="lgPass" type="password" autocomplete="current-password" maxlength="128"></label>'+
       '<button class="btn primary block" id="lgGo" type="submit">Sign in</button></form>'+
@@ -913,7 +923,7 @@ function notifPromptHTML(){
   if(notifStatus()!=='off') return '';
   var d=0; try{ d=Number(localStorage.getItem(NOTIF_PROMPT_KEY))||0; }catch(e){}
   if(d && Date.now()-d < 14*86400000) return '';
-  return '<div class="card notif"><b>🔔 Turn on notifications</b><div class="muted small">Find out when someone @mentions you'+(canEdit()?' or reports a result':'')+', even when the app is closed.</div>'+
+  return '<div class="card notif"><b>🔔 Turn on notifications</b><div class="muted small">Find out about new versions of the app and when someone @mentions you'+(canEdit()?' or reports a result':'')+', even when the app is closed.</div>'+
     '<div class="btns"><button class="btn sm primary" data-act="enableNotif">Turn on</button><button class="btn sm ghost" data-act="laterNotif">Not now</button></div></div>';
 }
 function devTime(d){ var u=d && d.updatedAt; return u && u.toMillis ? u.toMillis() : (Number(u)||0); }
@@ -956,6 +966,7 @@ window.onNotificationPermission=function(granted){
   if(granted){ syncPush(); toast('Notifications are on'); }
   else toast('Notifications are off. You can turn them on in Android settings.');
   if(session.state==='ready' && view==='chat' && $('#chatRoot')) refreshChat();
+  else if(session.state==='ready' && !sheets.length) render();
 };
 
 /* ---------- Firebase adapter ---------- */
@@ -1150,7 +1161,7 @@ var views = {};
 views.chat = chatView;
 views.home = function(){
   var L=S.league, total=S.fixtures.length, played=S.fixtures.filter(isPlayed).length;
-  var h=updateBanner()+'<div class="card hero"><div class="row between"><div class="grow"><div class="name">'+esc(L.name)+'</div><div class="muted small">Season '+esc(L.season)+' · '+(L.format==='double'?'Home & away':'Single round-robin')+' · '+esc(roleLabel())+'</div></div>'+
+  var h=notifPromptHTML()+updateBanner()+'<div class="card hero"><div class="row between"><div class="grow"><div class="name">'+esc(L.name)+'</div><div class="muted small">Season '+esc(L.season)+' · '+(L.format==='double'?'Home & away':'Single round-robin')+' · '+esc(roleLabel())+'</div></div>'+
     (canEdit()?'<button class="btn sm ghost" data-act="editLeague">Edit</button>':'')+'</div>'+
     '<div class="stats"><div class="stat"><b>'+S.teams.length+'</b><span class="muted small">Teams</span></div><div class="stat"><b>'+S.members.length+'</b><span class="muted small">Players</span></div><div class="stat"><b>'+played+'/'+total+'</b><span class="muted small">Played</span></div></div>'+
     '<div class="progress"><i style="width:'+(total?Math.round(played/total*100):0)+'%"></i></div></div>';
@@ -1777,7 +1788,7 @@ var actions={
   dismissReport:function(d){ dismissReport(d.id); },
   toggleMute:function(){ toggleMute(); },
   enableNotif:function(){ closeAllSheets(); if(notifStatus()==='granted'){ syncPush(); toast('Notifications are already on for this phone'); return; } try{ AndroidBridge.requestNotifications(); }catch(e){} },
-  laterNotif:function(){ try{ localStorage.setItem(NOTIF_PROMPT_KEY, String(Date.now())); }catch(e){} if($('#chatTop')) $('#chatTop').innerHTML=chatTopHTML(); },
+  laterNotif:function(){ try{ localStorage.setItem(NOTIF_PROMPT_KEY, String(Date.now())); }catch(e){} if($('#chatTop')) $('#chatTop').innerHTML=chatTopHTML(); else render(); },
   retry:function(){ location.reload(); }
 };
 document.addEventListener('click',function(e){

@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src data: blob:; connect-src 'self' https:; font-src 'none'; media-src 'none'; frame-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https:; font-src 'none'; media-src 'none'; frame-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1">
 <meta name="theme-color" content="#0b2e22">
@@ -153,6 +153,7 @@ body.auth{padding-bottom:24px}
 .authbox{max-width:420px;margin:28px auto 0;text-align:center}
 .authbox form{text-align:left;margin-top:16px}
 .authbox .logo{font-size:46px;margin-bottom:4px}
+.authbox img.logo{width:96px;height:96px;border-radius:24px;display:block;margin:0 auto 10px;box-shadow:0 8px 24px #0006}
 .authh{font-size:22px;margin:0 0 6px;text-transform:none;letter-spacing:normal;color:var(--text);font-weight:700}
 .spinner{width:34px;height:34px;border:3px solid var(--line);border-top-color:var(--accent);border-radius:50%;margin:30px auto 12px;animation:spin .8s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}

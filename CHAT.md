@@ -9,7 +9,7 @@ Each league now has its own **Chat** tab:
 - **Notifications:** each person chooses **All messages** or **Mentions only** per league. Message text is hidden on the lock screen. No notification is shown while you're looking at that chat. When you sign out, the phone stops getting notifications for that account.
 - **Unread badge:** the Chat tab shows how many new messages there are.
 
-Chat works without any of the steps below. The steps turn on **notifications**.
+Chat works without any of the steps below. The steps turn on **notifications**, for chat and for **"Update available"**. When a new version is published, every phone with an older version gets one notification, and tapping it opens the update screen.
 
 ## One-time setup (about 10 minutes)
 

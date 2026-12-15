@@ -82,6 +82,7 @@ public class MainActivity extends Activity {
         ASSETS.put("app.js", "text/javascript");
         ASSETS.put("firebase-sdk.js", "text/javascript");
         ASSETS.put("config.json", "application/json");
+        ASSETS.put("logo.webp", "image/webp");
     }
     private static final Pattern HOST_PATTERN = Pattern.compile("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$");
 
@@ -90,6 +91,7 @@ public class MainActivity extends Activity {
     private static final int REQ_UNLOCK = 1004;
     private static final int REQ_NOTIFICATIONS = 1005;
     static final String EXTRA_OPEN_LEAGUE = "openLeague";
+    static final String EXTRA_OPEN_UPDATE = "openUpdate";
     private static final Pattern LEAGUE_ID = Pattern.compile("^[A-Za-z0-9]{1,40}$");
 
     private static final int MAX_FILE_BYTES = 10 * 1024 * 1024; // backup files read / written
@@ -102,6 +104,7 @@ public class MainActivity extends Activity {
     private String apiHost;      // host of the account Worker from config.json (may be null)
     private String csp;
     private volatile String pendingOpenLeague;   // league chat to open (from a tapped notification)
+    private volatile boolean pendingOpenUpdate;  // "Update available" notification was tapped
 
     private boolean unlocked = false;
     private boolean authInProgress = false;
@@ -193,6 +196,7 @@ public class MainActivity extends Activity {
         if (savedInstanceState != null) web.restoreState(savedInstanceState);
         else web.loadUrl(START_URL);
         rememberOpenLeague(getIntent());
+        rememberOpenUpdate(getIntent());
         PushService.listener = this;
     }
 
@@ -203,6 +207,15 @@ public class MainActivity extends Activity {
         if (rememberOpenLeague(intent) && web != null) {
             web.evaluateJavascript("window.onOpenLeagueChat && window.onOpenLeagueChat()", null);
         }
+        if (rememberOpenUpdate(intent) && web != null) {
+            web.evaluateJavascript("window.onOpenUpdate && window.onOpenUpdate()", null);
+        }
+    }
+
+    private boolean rememberOpenUpdate(Intent intent) {
+        if (intent == null || !intent.getBooleanExtra(EXTRA_OPEN_UPDATE, false)) return false;
+        pendingOpenUpdate = true;
+        return true;
     }
 
     private boolean rememberOpenLeague(Intent intent) {
@@ -249,7 +262,7 @@ public class MainActivity extends Activity {
         StringBuilder connect = new StringBuilder("'self'");
         for (String h : FIREBASE_HOSTS) connect.append(" https://").append(h);
         if (apiHost != null) connect.append(" https://").append(apiHost);
-        csp = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src data: blob:; connect-src " + connect
+        csp = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src " + connect
                 + "; font-src 'none'; media-src 'none'; frame-src 'none'; worker-src 'none'; object-src 'none'; "
                 + "base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
     }
@@ -348,7 +361,7 @@ public class MainActivity extends Activity {
             if (mime != null) {
                 try {
                     InputStream in = getAssets().open(name);
-                    return new WebResourceResponse(mime, "utf-8", 200, "OK", headers, in);
+                    return new WebResourceResponse(mime, mime.startsWith("image/") ? null : "utf-8", 200, "OK", headers, in);
                 } catch (IOException ignored) {
                     // fall through to 404
                 }
@@ -445,9 +458,9 @@ public class MainActivity extends Activity {
     /* ------------------------------------------------------------------ app version (for update checks) */
 
     @SuppressWarnings("deprecation")
-    private long installedVersionCode() {
+    static long installedVersionCode(Context ctx) {
         try {
-            PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            PackageInfo pi = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0);
             return Build.VERSION.SDK_INT >= 28 ? pi.getLongVersionCode() : pi.versionCode;
         } catch (Exception e) {
             return 0;
@@ -520,7 +533,7 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public String getAppVersionCode() {
-            return String.valueOf(installedVersionCode());
+            return String.valueOf(installedVersionCode(MainActivity.this));
         }
 
         /**
@@ -629,6 +642,14 @@ public class MainActivity extends Activity {
         }
 
         /** League whose chat should open because a notification was tapped ("" if none). */
+        /** True once after the "Update available" notification was tapped. */
+        @JavascriptInterface
+        public boolean consumeOpenUpdate() {
+            boolean v = pendingOpenUpdate;
+            pendingOpenUpdate = false;
+            return v;
+        }
+
         @JavascriptInterface
         public String consumeOpenLeague() {
             String id = pendingOpenLeague;

@@ -1,7 +1,12 @@
 name: Build APK
 
+# Builds run for pushes to main (these are the ones members get), and as a check on pull
+# requests into main (built and tested, never published). Nothing else triggers a build.
 on:
   push:
+    branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 # The build only needs to read the code.
@@ -124,12 +129,12 @@ jobs:
           path: out/
           retention-days: 7
 
-  # Stage 2: only after stage 1 finished successfully. On the release branch the app is
-  # published to your Worker so members see "Update available"; on other branches this
-  # stage is a rehearsal that checks everything but uploads nothing.
+  # Stage 2: only after stage 1 finished successfully, and only for a push (or a manual run)
+  # on main. Publishing makes "Update available" appear in the app and sends the
+  # update notification to everyone's phone. Pull requests are never published.
   publish:
     needs: build
-    if: needs.build.outputs.signed == 'true'
+    if: needs.build.outputs.signed == 'true' && github.event_name != 'pull_request' && github.ref_name == (vars.RELEASE_BRANCH || 'main')
     runs-on: ubuntu-latest
     concurrency:
       group: publish-app
@@ -152,7 +157,7 @@ jobs:
           VERSION_CODE: ${{ needs.build.outputs.version_code }}
           VERSION_NAME: ${{ needs.build.outputs.version_name }}
           APK: ${{ needs.build.outputs.apk_name }}
-          RELEASE_BRANCH: ${{ vars.RELEASE_BRANCH || 'release/main' }}
+          RELEASE_BRANCH: ${{ vars.RELEASE_BRANCH || 'main' }}
         run: |
           if [ -z "$RELEASE_UPLOAD_KEY" ]; then
             echo "::notice::RELEASE_UPLOAD_KEY is not set, so this version was not published for in-app updates."
@@ -162,8 +167,7 @@ jobs:
           case "$API" in https://*) ;; *) echo "::error::apiUrl in app/src/main/assets/config.json must start with https://"; exit 1 ;; esac
           (cd out && sha256sum -c "$APK.sha256")
           if [ "$GITHUB_REF_NAME" != "$RELEASE_BRANCH" ]; then
-            echo "::notice::Rehearsal only: $GITHUB_REF_NAME is not the release branch ($RELEASE_BRANCH), so $VERSION_NAME was not published."
-            echo "**Not published:** \`$GITHUB_REF_NAME\` is not the release branch (\`$RELEASE_BRANCH\`). Merge into it to publish." >> "$GITHUB_STEP_SUMMARY"; exit 0
+            echo "::error::Refusing to publish from $GITHUB_REF_NAME: only $RELEASE_BRANCH is published."; exit 1
           fi
           STATUS=$(curl -sS -o publish.json -w '%{http_code}' -X PUT "$API/v1/app/upload" \
             -H "Authorization: Bearer $RELEASE_UPLOAD_KEY" \
@@ -173,7 +177,8 @@ jobs:
           cat publish.json; echo
           if [ "$STATUS" = "200" ]; then
             echo "Published $VERSION_NAME. Members will see 'Update available' in the app."
-            echo "### ✅ Published $VERSION_NAME: members now see **Update available** in the app." >> "$GITHUB_STEP_SUMMARY"
+            if [ "$(jq -r '.notified // false' publish.json)" = "true" ]; then NOTE="and got an update notification on their phones"; else NOTE="(the phone notification could not be sent: see CHAT.md, step 2)"; fi
+            echo "### ✅ Published $VERSION_NAME: members now see **Update available** in the app $NOTE." >> "$GITHUB_STEP_SUMMARY"
           elif [ "$STATUS" = "409" ]; then
             echo "::notice::$VERSION_NAME (or newer) is already published, so nothing changed."
             echo "### $VERSION_NAME was not published: the same or a newer version is already live." >> "$GITHUB_STEP_SUMMARY"
