@@ -11,9 +11,12 @@
  *   SERVICE_ACCOUNT       secret  the service-account JSON key (whole file contents)
  *   SETUP_KEY             secret  one-time key used to create the super admin (delete afterwards)
  *   ALLOWED_ORIGINS       text    optional, defaults to https://appassets.androidplatform.net
+ *   RELEASE_UPLOAD_KEY    secret  key the GitHub build uses to publish new app versions (in-app updates)
+ *   APP_RELEASES          KV namespace binding that stores the latest APK (in-app updates)
  */
 
 const MAX_BODY = 64 * 1024;
+const MAX_APK = 20 * 1024 * 1024;      // Workers KV values can be up to 25 MiB
 const USERNAME_RE = /^[a-z0-9][a-z0-9._]{2,19}$/;
 const ID_RE = /^[A-Za-z0-9]{1,40}$/;
 const UID_RE = /^[A-Za-z0-9]{1,128}$/;
@@ -33,6 +36,9 @@ export default {
     try {
       const url = new URL(request.url);
       if (url.pathname === '/health' && request.method === 'GET') return json({ ok: true }, 200, cors);
+      if (url.pathname === '/v1/setup-status' && request.method === 'GET') return json({ open: await setupOpen(env) }, 200, cors);
+      if (url.pathname === '/v1/app/upload' && request.method === 'PUT') return json(await uploadRelease(request, env), 200, cors);
+      if (url.pathname.startsWith('/v1/app/file/') && (request.method === 'GET' || request.method === 'HEAD')) return await serveReleaseFile(env, url);
       const m = url.pathname.match(/^\/v1\/([a-zA-Z.]+)$/);
       if (!m || request.method !== 'POST') fail(404, 'not_found');
       checkConfig(env);
@@ -41,7 +47,7 @@ export default {
       if (!action) fail(404, 'unknown_action');
       if (m[1] === 'setup') return json(await action(env, null, body), 200, cors);
       const caller = await authenticate(request, env);
-      return json(await action(env, caller, body), 200, cors);
+      return json(await action(env, caller, body, request), 200, cors);
     } catch (e) {
       if (e instanceof ApiError) return json({ error: e.code, message: e.message }, e.status, cors);
       return json({ error: 'server_error' }, 500, cors);
@@ -71,7 +77,8 @@ function corsHeaders(request, env) {
 }
 
 function checkConfig(env) {
-  if (!env.FIREBASE_PROJECT_ID || !/^[a-z0-9-]{4,40}$/.test(env.FIREBASE_PROJECT_ID) || !env.SERVICE_ACCOUNT) fail(503, 'not_configured');
+  if (!env.FIREBASE_PROJECT_ID || !/^[a-z0-9-]{4,40}$/.test(env.FIREBASE_PROJECT_ID)) fail(503, 'not_configured', 'FIREBASE_PROJECT_ID is missing or invalid (use the project id, e.g. kickoff-league-1a2b3).');
+  if (!env.SERVICE_ACCOUNT) fail(503, 'not_configured', 'SERVICE_ACCOUNT secret is missing.');
 }
 
 async function readJson(request) {
@@ -180,8 +187,8 @@ async function accessToken(env) {
   const now = Math.floor(Date.now() / 1000);
   if (tokenCache.token && tokenCache.exp > now + 120) return tokenCache.token;
   let sa;
-  try { sa = JSON.parse(env.SERVICE_ACCOUNT); } catch (e) { fail(503, 'not_configured'); }
-  if (!sa.client_email || !sa.private_key) fail(503, 'not_configured');
+  try { sa = JSON.parse(env.SERVICE_ACCOUNT); } catch (e) { fail(503, 'not_configured', 'SERVICE_ACCOUNT is not valid JSON. Paste the entire key file, from { to }.'); }
+  if (!sa.client_email || !sa.private_key) fail(503, 'not_configured', 'SERVICE_ACCOUNT is missing client_email or private_key. Paste the entire key file.');
   const header = b64url(enc.encode(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid: sa.private_key_id })));
   const claims = b64url(enc.encode(JSON.stringify({
     iss: sa.client_email, scope: 'https://www.googleapis.com/auth/cloud-platform',
@@ -193,7 +200,12 @@ async function accessToken(env) {
     method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: 'grant_type=' + encodeURIComponent('urn:ietf:params:oauth:grant-type:jwt-bearer') + '&assertion=' + header + '.' + claims + '.' + b64url(sig),
   });
-  if (!r.ok) fail(503, 'google_auth_failed');
+  if (!r.ok) {
+    let why = '';
+    try { const d = await r.json(); why = String(d.error_description || d.error || '').slice(0, 120); } catch (e) {}
+    console.error('token error', r.status, why);
+    fail(503, 'google_auth_failed', 'The SERVICE_ACCOUNT key was rejected by Google' + (why ? ' (' + why + ')' : '') + '. Paste the whole JSON key file again, or create a new key.');
+  }
   const d = await r.json();
   tokenCache = { token: d.access_token, exp: now + (d.expires_in || 3600) };
   return tokenCache.token;
@@ -217,13 +229,13 @@ async function createAuthUser(env, username, password, displayName) {
     const msg = r.data && r.data.error && r.data.error.message || '';
     if (msg.startsWith('EMAIL_EXISTS')) fail(409, 'username_taken', 'That username is already taken');
     if (msg.startsWith('WEAK_PASSWORD')) fail(400, 'weak_password', 'Password is too weak');
-    fail(502, 'auth_error');
+    fail(502, 'auth_error', googleProblem('auth', r));
   }
   return r.data.localId;
 }
 async function updateAuthUser(env, fields) {
   const r = await google(env, idt(env) + ':update', fields);
-  if (!r.ok) fail(502, 'auth_error');
+  if (!r.ok) fail(502, 'auth_error', googleProblem('auth', r));
 }
 async function deleteAuthUser(env, uid) { await google(env, idt(env) + ':delete', { localId: uid }); }
 
@@ -256,23 +268,66 @@ function fromValue(v) {
 }
 function fromFields(f) { const o = {}; for (const k in f) o[k] = fromValue(f[k]); return o; }
 
+/** True only when Google says the whole database is missing – not when one document is missing. */
+function databaseMissing(r) {
+  const msg = (r.data && r.data.error && r.data.error.message) || '';
+  return /database \(?[^)\s]*\)? does not exist|does not exist for project|Datastore Mode/i.test(msg);
+}
+
+/** Turns a Google API error into a message that says what to fix (no secrets included). */
+function googleProblem(kind, r) {
+  const e = (r.data && r.data.error) || {};
+  const status = typeof e.status === 'string' ? e.status : '';
+  const text = typeof e.message === 'string' ? e.message.slice(0, 160) : '';
+  console.error(kind + ' error', r.status, status, text);
+  let hint = '';
+  if (/has not been used|is disabled|SERVICE_DISABLED/i.test(text + status))
+    hint = (kind === 'db' ? 'The Cloud Firestore API' : 'The Identity Toolkit API') + ' is not enabled for this project. Finish the Firebase setup steps, wait a few minutes, then try again.';
+  else if (r.status === 403 || status === 'PERMISSION_DENIED')
+    hint = kind === 'db' ? 'The service account needs the “Cloud Datastore User” role, and FIREBASE_PROJECT_ID must be your project id.'
+                         : 'The service account needs the “Firebase Authentication Admin” role, and FIREBASE_PROJECT_ID must be your project id.';
+  else if (kind === 'db' && databaseMissing(r) && !/Datastore Mode/i.test(text))
+    hint = 'Firestore database not found. Create it in Firebase › Firestore Database (keep the default database).';
+  else if (/Datastore Mode|datastore mode/i.test(text))
+    hint = 'The database is in Datastore mode. It must be a Firestore (native mode) database.';
+  else if (/CONFIGURATION_NOT_FOUND/.test(text))
+    hint = 'Firebase Authentication is not set up. In Firebase › Authentication click Get started and enable Email/Password.';
+  else if (/OPERATION_NOT_ALLOWED/.test(text))
+    hint = 'Email/Password sign-in is turned off. Enable it in Firebase › Authentication › Sign-in method.';
+  return (kind === 'db' ? 'Database error' : 'Login service error') + ' (' + (status || r.status) + '). ' + (hint || text);
+}
+
 async function getDoc(env, path) {
   const r = await google(env, fsBase(env) + '/' + path, undefined, 'GET');
-  if (r.status === 404) return null;
-  if (!r.ok) fail(502, 'db_error');
+  if (r.status === 404 && !databaseMissing(r)) return null;   // that document simply doesn't exist yet
+  if (!r.ok) fail(502, 'db_error', googleProblem('db', r));
   return fromFields(r.data.fields || {});
+}
+async function getDocMeta(env, path) {
+  const r = await google(env, fsBase(env) + '/' + path, undefined, 'GET');
+  if (r.status === 404 && !databaseMissing(r)) return null;
+  if (!r.ok) fail(502, 'db_error', googleProblem('db', r));
+  return { data: fromFields(r.data.fields || {}), updateTime: r.data.updateTime };
+}
+async function batchGet(env, paths) {
+  if (!paths.length) return {};
+  const r = await google(env, fsBase(env) + ':batchGet', { documents: paths.map(p => docName(env, p)) });
+  if (!r.ok) fail(502, 'db_error', googleProblem('db', r));
+  const out = {};
+  for (const x of r.data || []) if (x.found) out[x.found.name.split('/documents/')[1]] = fromFields(x.found.fields || {});
+  return out;
 }
 async function commit(env, writes) {
   const r = await google(env, fsBase(env) + ':commit', { writes });
   if (!r.ok) {
     const st = r.data && r.data.error && r.data.error.status;
-    if (st === 'ALREADY_EXISTS' || st === 'FAILED_PRECONDITION' || st === 'NOT_FOUND') fail(409, 'conflict');
-    fail(502, 'db_error');
+    if ((st === 'ALREADY_EXISTS' || st === 'FAILED_PRECONDITION' || st === 'NOT_FOUND') && !databaseMissing(r)) fail(409, 'conflict');
+    fail(502, 'db_error', googleProblem('db', r));
   }
 }
 async function query(env, structuredQuery) {
   const r = await google(env, fsBase(env) + ':runQuery', { structuredQuery });
-  if (!r.ok) fail(502, 'db_error');
+  if (!r.ok) fail(502, 'db_error', googleProblem('db', r));
   return (r.data || []).filter(x => x.document).map(x => ({ id: x.document.name.split('/').pop(), ...fromFields(x.document.fields || {}) }));
 }
 const W = {
@@ -400,7 +455,7 @@ const ACTIONS = {
     if (!canManageMember(caller, target, lg)) fail(403, 'forbidden', 'You can only reset passwords of members in leagues you manage');
     const password = tempPassword();
     await updateAuthUser(env, { localId: target.uid, password, validSince: String(Math.floor(Date.now() / 1000)) });
-    await commit(env, [W.patch(env, 'users/' + target.uid, { mustChangePassword: true }, ['mustChangePassword']), audit(env, caller.uid, 'users.resetPassword', target.uid)]);
+    await commit(env, [W.patch(env, 'users/' + target.uid, { mustChangePassword: true, devices: {} }, ['mustChangePassword', 'devices']), audit(env, caller.uid, 'users.resetPassword', target.uid)]);
     return { ok: true, username: target.username, tempPassword: password };
   },
 
@@ -412,7 +467,7 @@ const ACTIONS = {
     await loadUser(env, uid);
     const disabled = b.disabled === true;
     await updateAuthUser(env, { localId: uid, disableUser: disabled, ...(disabled ? { validSince: String(Math.floor(Date.now() / 1000)) } : {}) });
-    await commit(env, [W.patch(env, 'users/' + uid, { disabled }, ['disabled']), audit(env, caller.uid, disabled ? 'users.disable' : 'users.enable', uid)]);
+    await commit(env, [W.patch(env, 'users/' + uid, disabled ? { disabled, devices: {} } : { disabled }, disabled ? ['disabled', 'devices'] : ['disabled']), audit(env, caller.uid, disabled ? 'users.disable' : 'users.enable', uid)]);
     return { ok: true };
   },
 
@@ -468,6 +523,106 @@ const ACTIONS = {
     return { ok: true };
   },
 
+  /**
+   * Sends phone notifications for a new chat message, once per message:
+   *  - @mentioned members always ("mention"),
+   *  - league admins for a result report ("result"),
+   *  - everyone else in the league unless they muted it ("message").
+   */
+  async 'chat.notify'(env, caller, b) {
+    const lg = await loadLeague(env, b.leagueId);
+    const leagueId = b.leagueId;
+    const messageId = needId(b.messageId, 'invalid_message');
+    if (!caller.isSuper && !lg.members[caller.uid]) fail(403, 'forbidden');
+    const path = 'leagues/' + leagueId + '/messages/' + messageId;
+    const msg = await getDocMeta(env, path);
+    if (!msg) fail(404, 'message_not_found');
+    const m = msg.data;
+    if (m.uid !== caller.uid) fail(403, 'forbidden', 'You can only send notifications for your own messages');
+    if (m.notified) return { ok: true, sent: 0, already: true };
+    const created = Date.parse(m.createdAt || '');
+    if (!created || Date.now() - created > 15 * 60 * 1000 || m.deleted) return { ok: true, sent: 0, skipped: 'old' };
+    try {  // claim the message so a retry can never notify twice
+      await commit(env, [{ update: { name: docName(env, path), fields: toFields({ notified: true }) }, updateMask: { fieldPaths: ['notified'] }, currentDocument: { updateTime: msg.updateTime } }]);
+    } catch (e) { if (e instanceof ApiError && e.status === 409) return { ok: true, sent: 0, already: true }; throw e; }
+
+    const members = Object.keys(lg.members).filter(u => UID_RE.test(u) && u !== caller.uid);
+    const mentions = new Set(Array.isArray(m.mentions) ? m.mentions.filter(u => typeof u === 'string') : []);
+    const isResult = m.type === 'result' && m.result && typeof m.result === 'object';
+    const leagueName = cleanText(lg.name, 50) || 'League';
+    const author = cleanText(m.name, 50) || 'Someone';
+    let resultLine = '';
+    if (isResult) {
+      const f = (lg.fixtures || {})[m.result.fixtureId] || {};
+      const tn = id => cleanText(((lg.teams || {})[id] || {}).name, 40) || 'Team';
+      resultLine = tn(f.homeId) + ' ' + Number(m.result.homeGoals) + '–' + Number(m.result.awayGoals) + ' ' + tn(f.awayId);
+    }
+    const text = cleanText(m.text, 1000);
+    const preview = text.length > 140 ? text.slice(0, 137) + '…' : text;
+    const users = await batchGet(env, members.map(u => 'users/' + u));
+    const jobs = [];
+    for (const uid of members) {
+      const u = users['users/' + uid];
+      if (!u || u.disabled) continue;
+      let kind = null;
+      if (mentions.has(uid)) kind = 'mention';
+      else if (isResult && lg.members[uid].role === 'admin') kind = 'result';
+      else if (!(u.muted && u.muted[leagueId])) kind = 'message';
+      if (!kind) continue;
+      for (const [devId, d] of Object.entries(u.devices || {})) {
+        if (d && typeof d.token === 'string' && d.token.length > 20 && d.token.length < 4096 && /^[A-Za-z0-9_-]{1,64}$/.test(devId)) jobs.push({ uid, devId, token: d.token, kind });
+      }
+    }
+    const rank = { mention: 0, result: 1, message: 2 };
+    jobs.sort((a, b) => rank[a.kind] - rank[b.kind]);
+    const MAX_PUSH = 40;   // keeps one request inside the free plan's subrequest limit
+    const send = jobs.slice(0, MAX_PUSH);
+    const titles = {
+      mention: author + ' mentioned you · ' + leagueName,
+      result: 'Result reported · ' + leagueName,
+      message: author + ' · ' + leagueName,
+    };
+    const bodyFor = kind => kind === 'result' ? resultLine + ' (reported by ' + author + ')' : (isResult ? 'Reported ' + resultLine : preview);
+    const stale = [];
+    let sent = 0;
+    await Promise.all(send.map(async j => {
+      const r = await google(env, 'https://fcm.googleapis.com/v1/projects/' + env.FIREBASE_PROJECT_ID + '/messages:send', {
+        message: {
+          token: j.token,
+          data: { kind: j.kind, leagueId, messageId, title: titles[j.kind].slice(0, 120), body: bodyFor(j.kind).slice(0, 240) },
+          android: { priority: 'HIGH', ttl: '86400s' },
+        },
+      });
+      if (r.ok) { sent++; return; }
+      const code = JSON.stringify((r.data && r.data.error) || {});
+      if (r.status === 404 || /UNREGISTERED|registration-token-not-registered/.test(code)) stale.push(j);
+      else console.error('push error', r.status, code.slice(0, 200));
+    }));
+    if (stale.length) {   // forget phones that no longer exist
+      await commit(env, stale.map(j => W.patch(env, 'users/' + j.uid, {}, ['devices.' + fp(j.devId)]))).catch(() => {});
+    }
+    return { ok: true, sent, dropped: Math.max(0, jobs.length - MAX_PUSH), removedDevices: stale.length };
+  },
+
+  /** A private download link for the latest APK, valid for 10 minutes (signed-in, active users only). */
+  async 'app.downloadLink'(env, caller, b, request) {
+    if (!env.APP_RELEASES) fail(404, 'no_release');
+    const meta = await env.APP_RELEASES.get('meta', 'json');
+    if (!meta) fail(404, 'no_release', 'No version has been published yet');
+    const exp = Math.floor(Date.now() / 1000) + 600;
+    const sig = await linkSignature(env, meta.versionCode, exp);
+    const name = 'KickOff-Manager-' + String(meta.versionName).replace(/[^0-9A-Za-z.-]/g, '_') + '.apk';
+    return { url: new URL(request.url).origin + '/v1/app/file/' + meta.versionCode + '/' + exp + '/' + sig + '/' + name, versionName: meta.versionName, expiresAt: exp };
+  },
+
+  /** Latest published app version (signed-in, active users only). */
+  async 'app.latest'(env) {
+    if (!env.APP_RELEASES) return { none: true };
+    const meta = await env.APP_RELEASES.get('meta', 'json');
+    if (!meta) return { none: true };
+    return { versionCode: meta.versionCode, versionName: meta.versionName, size: meta.size, sha256: meta.sha256, publishedAt: meta.publishedAt };
+  },
+
   /** Link a league member's account to a player in the roster (or unlink with playerId null). */
   async 'leagues.linkPlayer'(env, caller, b) {
     const lg = await loadLeague(env, b.leagueId);
@@ -496,6 +651,71 @@ const ACTIONS = {
     return { ok: true };
   },
 };
+
+/* ================================================================== in-app updates */
+
+/** Called by the GitHub build: stores a new signed APK. Refuses anything that isn't newer. */
+async function uploadRelease(request, env) {
+  const key = env.RELEASE_UPLOAD_KEY;
+  if (typeof key !== 'string' || key.length < 32 || !env.APP_RELEASES) fail(503, 'not_configured', 'Set RELEASE_UPLOAD_KEY (32+ characters) and bind the APP_RELEASES KV namespace');
+  const h = request.headers.get('Authorization') || '';
+  if (!(await sameSecret(h.startsWith('Bearer ') ? h.slice(7) : '', key))) fail(401, 'unauthorized');
+  const versionCode = Number(request.headers.get('X-Version-Code'));
+  const versionName = String(request.headers.get('X-Version-Name') || '');
+  if (!Number.isInteger(versionCode) || versionCode < 1 || versionCode > 2100000000) fail(400, 'bad_version');
+  if (!/^[0-9A-Za-z.\- ]{1,40}$/.test(versionName)) fail(400, 'bad_version_name');
+  if (Number(request.headers.get('Content-Length') || 0) > MAX_APK) fail(413, 'too_large');
+  const buf = await request.arrayBuffer();
+  if (buf.byteLength > MAX_APK) fail(413, 'too_large');
+  const bytes = new Uint8Array(buf);
+  if (bytes.length < 1024 || bytes[0] !== 0x50 || bytes[1] !== 0x4b) fail(400, 'not_an_apk');   // APKs are zip files ("PK")
+  const old = await env.APP_RELEASES.get('meta', 'json');
+  if (old && old.versionCode >= versionCode) fail(409, 'not_newer', 'Version ' + versionCode + ' is not newer than the published ' + old.versionCode);
+  const sha256 = [...new Uint8Array(await crypto.subtle.digest('SHA-256', buf))].map(b => b.toString(16).padStart(2, '0')).join('');
+  await env.APP_RELEASES.put('apk:' + versionCode, buf);
+  const meta = { versionCode, versionName, size: bytes.length, sha256, publishedAt: new Date().toISOString(), previous: old ? old.versionCode : null };
+  await env.APP_RELEASES.put('meta', JSON.stringify(meta));
+  if (old && old.previous) await env.APP_RELEASES.delete('apk:' + old.previous);   // keep only the current and the previous APK
+  return { ok: true, versionCode, versionName, sha256, size: bytes.length };
+}
+
+/** HMAC signature for a download link, keyed from RELEASE_UPLOAD_KEY (never sent to the app). */
+async function linkSignature(env, versionCode, exp) {
+  const key = env.RELEASE_UPLOAD_KEY;
+  if (typeof key !== 'string' || key.length < 32) fail(503, 'not_configured');
+  const k = await crypto.subtle.importKey('raw', enc.encode('download-link:' + key), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return b64url(new Uint8Array(await crypto.subtle.sign('HMAC', k, enc.encode(versionCode + '.' + exp))));
+}
+
+/** Serves the APK for a valid, unexpired download link. The browser downloads it; Android installs it. */
+async function serveReleaseFile(env, url) {
+  const m = url.pathname.match(/^\/v1\/app\/file\/(\d{1,10})\/(\d{10})\/([A-Za-z0-9_-]{43})\/KickOff-Manager-[0-9A-Za-z._-]{1,60}\.apk$/);
+  if (!m || !env.APP_RELEASES) fail(404, 'not_found');
+  const v = Number(m[1]), exp = Number(m[2]), now = Math.floor(Date.now() / 1000);
+  if (exp < now || exp > now + 900) fail(410, 'link_expired', 'This download link has expired. Tap Update in the app again.');
+  if (!(await sameSecret(m[3], await linkSignature(env, v, exp)))) fail(404, 'not_found');
+  const data = await env.APP_RELEASES.get('apk:' + v, 'arrayBuffer');
+  if (!data) fail(404, 'not_found');
+  const name = url.pathname.split('/').pop();
+  return new Response(data, { status: 200, headers: {
+    'Content-Type': 'application/vnd.android.package-archive', 'Content-Length': String(data.byteLength),
+    'Content-Disposition': 'attachment; filename="' + name + '"',
+    'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',
+  } });
+}
+
+/** Is first-time setup still possible? Only while SETUP_KEY is set AND no super admin exists. */
+async function setupOpen(env) {
+  if (typeof env.SETUP_KEY !== 'string' || env.SETUP_KEY.length < 24) return false;   // no database read once the key is removed
+  try {
+    checkConfig(env);
+    const existing = await query(env, {
+      from: [{ collectionId: 'users' }],
+      where: { fieldFilter: { field: { fieldPath: 'role' }, op: 'EQUAL', value: { stringValue: 'superadmin' } } }, limit: 1,
+    });
+    return existing.length === 0;
+  } catch (e) { return false; }
+}
 
 async function sameSecret(a, b) {
   const [x, y] = await Promise.all([crypto.subtle.digest('SHA-256', enc.encode(a)), crypto.subtle.digest('SHA-256', enc.encode(b))]);

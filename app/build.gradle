@@ -19,7 +19,7 @@ android {
         minSdk 26
         targetSdk 34
         versionCode 100 + buildNumber
-        versionName "2.0." + buildNumber
+        versionName "2.1." + buildNumber
     }
 
     signingConfigs {
@@ -52,4 +52,10 @@ android {
         includeInApk false
         includeInBundle false
     }
+}
+
+dependencies {
+    // Chat notifications only (no analytics, no ads). Firebase is set up in code from config.json.
+    implementation platform('com.google.firebase:firebase-bom:33.7.0')
+    implementation 'com.google.firebase:firebase-messaging'
 }
