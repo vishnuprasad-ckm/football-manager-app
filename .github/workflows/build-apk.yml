@@ -9,30 +9,40 @@ permissions:
   contents: read
 
 jobs:
+  # Stage 1: build, sign and check the app. Nothing reaches members from here.
   build:
     runs-on: ubuntu-latest
+    outputs:
+      version_name: ${{ steps.check.outputs.version_name }}
+      version_code: ${{ steps.check.outputs.version_code }}
+      apk_name: ${{ steps.check.outputs.apk_name }}
+      api_url: ${{ steps.check.outputs.api_url }}
+      signed: ${{ steps.key.outputs.signed }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
 
       # Also verifies the Gradle wrapper checksum against the official Gradle releases.
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v5
 
       - name: Load release signing key (from repository secrets)
+        id: key
         env:
           KEYSTORE_BASE64: ${{ secrets.KICKOFF_KEYSTORE_BASE64 }}
         run: |
           if [ -n "$KEYSTORE_BASE64" ]; then
             echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
             echo "KICKOFF_KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
             echo "Signing with your release key."
           else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
             echo "::warning::No release key configured. The APK is signed with a temporary key; see SECURITY.md to add your own."
           fi
 
@@ -44,42 +54,119 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew assembleRelease --no-daemon
-          mkdir -p out
-          cp app/build/outputs/apk/release/*.apk out/KickOff-Manager.apk
-          sha256sum out/KickOff-Manager.apk | tee out/KickOff-Manager.apk.sha256
-          echo "Signing certificate (must stay the same for every release):"
-          "$ANDROID_HOME"/build-tools/$(ls "$ANDROID_HOME"/build-tools | sort -V | tail -1)/apksigner verify --print-certs out/KickOff-Manager.apk | grep -i "SHA-256" || true
-
-      # In-app updates: signed builds on the release branch are published to your Worker,
-      # and members get "Update available" in the app. Needs the RELEASE_UPLOAD_KEY secret.
-      - name: Publish this version for in-app updates
-        if: env.KICKOFF_KEYSTORE_FILE != ''
-        env:
-          RELEASE_UPLOAD_KEY: ${{ secrets.RELEASE_UPLOAD_KEY }}
-          RELEASE_BRANCH: ${{ vars.RELEASE_BRANCH || 'release/main' }}
-        run: |
-          if [ -z "$RELEASE_UPLOAD_KEY" ]; then echo "::notice::RELEASE_UPLOAD_KEY is not set, so this version was not published for in-app updates."; exit 0; fi
-          if [ "$GITHUB_REF_NAME" != "$RELEASE_BRANCH" ]; then echo "::notice::Branch $GITHUB_REF_NAME is not the release branch ($RELEASE_BRANCH), so this version was not published."; exit 0; fi
-          API=$(jq -r '.apiUrl' app/src/main/assets/config.json | sed 's#/*$##')
-          case "$API" in https://*) ;; *) echo "::error::apiUrl in app/src/main/assets/config.json must start with https://"; exit 1 ;; esac
-          VERSION_CODE=$((100 + GITHUB_RUN_NUMBER))      # same formula as app/build.gradle
-          VERSION_NAME="2.0.$GITHUB_RUN_NUMBER"
-          STATUS=$(curl -sS -o publish.json -w '%{http_code}' -X PUT "$API/v1/app/upload" \
-            -H "Authorization: Bearer $RELEASE_UPLOAD_KEY" \
-            -H "X-Version-Code: $VERSION_CODE" -H "X-Version-Name: $VERSION_NAME" \
-            -H "Content-Type: application/vnd.android.package-archive" \
-            --data-binary @out/KickOff-Manager.apk)
-          cat publish.json; echo
-          if [ "$STATUS" = "200" ]; then echo "Published $VERSION_NAME. Members will see 'Update available' in the app."
-          elif [ "$STATUS" = "409" ]; then echo "::notice::$VERSION_NAME (or newer) is already published, so nothing changed."
-          else echo "::error::Publishing failed (HTTP $STATUS). Check RELEASE_UPLOAD_KEY in GitHub and Cloudflare, and the APP_RELEASES binding."; exit 1; fi
 
       - name: Remove signing key
         if: always()
         run: rm -f "$RUNNER_TEMP/release.jks"
 
-      - uses: actions/upload-artifact@v4
+      # Reads the version from the finished app itself and checks that everything is inside.
+      - name: Check the app
+        id: check
+        run: |
+          set -e
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          SRC=$(ls app/build/outputs/apk/release/*.apk | head -1)
+          BADGING=$("$BT/aapt2" dump badging "$SRC")
+          PKG=$(echo "$BADGING" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")
+          CODE=$(echo "$BADGING" | sed -n "s/^package: .* versionCode='\([0-9]*\)'.*/\1/p")
+          NAME=$(echo "$BADGING" | sed -n "s/^package: .* versionName='\([^']*\)'.*/\1/p")
+          [ "$PKG" = "com.kickoff.manager" ] || { echo "::error::Unexpected package name: $PKG"; exit 1; }
+          echo "$CODE" | grep -Eq '^[0-9]{3,9}$' || { echo "::error::Could not read the version code"; exit 1; }
+          echo "$NAME" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "::error::Could not read the version name"; exit 1; }
+
+          MANIFEST=$("$BT/aapt2" dump xmltree --file AndroidManifest.xml "$SRC")
+          FILES=$(unzip -Z1 "$SRC")
+          missing=""
+          for f in assets/index.html assets/app.js assets/firebase-sdk.js assets/config.json; do
+            echo "$FILES" | grep -qx "$f" || missing="$missing $f"
+          done
+          echo "$MANIFEST" | grep -q 'com.kickoff.manager.PushService' || missing="$missing PushService"
+          echo "$MANIFEST" | grep -q 'com.kickoff.manager.KickOffApp' || missing="$missing KickOffApp"
+          echo "$BADGING" | grep -q "android.permission.POST_NOTIFICATIONS" || missing="$missing POST_NOTIFICATIONS"
+          if echo "$BADGING" | grep -q "REQUEST_INSTALL_PACKAGES"; then echo "::error::The app must not ask to install other apps (Play Protect flags it)"; exit 1; fi
+          [ -z "$missing" ] || { echo "::error::Missing from the app:$missing"; exit 1; }
+
+          CFG=app/src/main/assets/config.json
+          API=$(jq -r '.apiUrl // ""' "$CFG" | sed 's#/*$##')
+          case "$API" in https://*) ;; *) echo "::error::apiUrl in $CFG must start with https://"; exit 1 ;; esac
+          if [ "$(jq -r '.android.appId // ""' "$CFG")" = "" ]; then
+            NOTIF="Off: config.json has no \"android\" section (see CHAT.md, step 1)"
+            echo "::warning::Chat notifications are off in this build: config.json has no \"android\" section. See CHAT.md, step 1."
+          else NOTIF="On"; fi
+
+          mkdir -p out
+          APK="KickOff-Manager-$NAME.apk"
+          cp "$SRC" "out/$APK"
+          SHA=$(sha256sum "out/$APK" | cut -d' ' -f1)
+          echo "$SHA  $APK" > "out/$APK.sha256"
+          CERT=$("$BT/apksigner" verify --print-certs "out/$APK" | sed -n 's/.*certificate SHA-256 digest: //p' | head -1)
+
+          echo "version_name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "version_code=$CODE" >> "$GITHUB_OUTPUT"
+          echo "apk_name=$APK" >> "$GITHUB_OUTPUT"
+          echo "api_url=$API" >> "$GITHUB_OUTPUT"
+          {
+            echo "## KickOff Manager $NAME"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Version | **$NAME** (build $CODE) |"
+            echo "| Branch | \`$GITHUB_REF_NAME\` |"
+            echo "| Commit | \`${GITHUB_SHA:0:7}\` |"
+            echo "| APK file | \`$APK\` (in **Artifacts** below) |"
+            echo "| SHA-256 | \`$SHA\` |"
+            echo "| Signing certificate | \`$CERT\` |"
+            echo "| Chat notifications | $NOTIF |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "Built $NAME (build $CODE). Signing certificate: $CERT"
+
+      - uses: actions/upload-artifact@v7
         with:
-          name: KickOff-Manager-APK
+          name: KickOff-Manager-${{ steps.check.outputs.version_name }}
           path: out/
           retention-days: 7
+
+  # Stage 2: only after stage 1 finished successfully, and only on the release branch,
+  # the app is published to your Worker so members see "Update available".
+  publish:
+    needs: build
+    if: needs.build.outputs.signed == 'true' && github.ref_name == (vars.RELEASE_BRANCH || 'release/main')
+    runs-on: ubuntu-latest
+    concurrency:
+      group: publish-app
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: KickOff-Manager-${{ needs.build.outputs.version_name }}
+          path: out
+
+      - name: Publish this version for in-app updates
+        env:
+          RELEASE_UPLOAD_KEY: ${{ secrets.RELEASE_UPLOAD_KEY }}
+          API: ${{ needs.build.outputs.api_url }}
+          VERSION_CODE: ${{ needs.build.outputs.version_code }}
+          VERSION_NAME: ${{ needs.build.outputs.version_name }}
+          APK: ${{ needs.build.outputs.apk_name }}
+        run: |
+          if [ -z "$RELEASE_UPLOAD_KEY" ]; then
+            echo "::notice::RELEASE_UPLOAD_KEY is not set, so this version was not published for in-app updates."
+            echo "**Not published:** RELEASE_UPLOAD_KEY is not set." >> "$GITHUB_STEP_SUMMARY"; exit 0
+          fi
+          (cd out && sha256sum -c "$APK.sha256")
+          STATUS=$(curl -sS -o publish.json -w '%{http_code}' -X PUT "$API/v1/app/upload" \
+            -H "Authorization: Bearer $RELEASE_UPLOAD_KEY" \
+            -H "X-Version-Code: $VERSION_CODE" -H "X-Version-Name: $VERSION_NAME" \
+            -H "Content-Type: application/vnd.android.package-archive" \
+            --data-binary @"out/$APK")
+          cat publish.json; echo
+          if [ "$STATUS" = "200" ]; then
+            echo "Published $VERSION_NAME. Members will see 'Update available' in the app."
+            echo "### ✅ Published $VERSION_NAME: members now see **Update available** in the app." >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$STATUS" = "409" ]; then
+            echo "::notice::$VERSION_NAME (or newer) is already published, so nothing changed."
+            echo "### $VERSION_NAME was not published: the same or a newer version is already live." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::Publishing failed (HTTP $STATUS). Check RELEASE_UPLOAD_KEY in GitHub and Cloudflare, and the APP_RELEASES binding."
+            exit 1
+          fi

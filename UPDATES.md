@@ -1,12 +1,18 @@
 # Updates: from the app, no uninstall, stay signed in
 
-Once this is set up, every time you push a change to the **release/main** branch:
-1. GitHub builds the APK, signed with **your** permanent key, with the next version number (e.g. `2.0.15`).
-2. The build **publishes** it to your Cloudflare Worker.
+Once this is set up, every time you push or merge a change into your release branch (**main**, set by the `RELEASE_BRANCH` repository variable):
+1. **Stage 1, build:** GitHub builds the APK, signed with **your** permanent key, with the next version number (e.g. `2.1.21`). It then checks the finished app: the package name, the version, the required files, and that it doesn't ask to install other apps.
+2. **Stage 2, publish:** only after stage 1 has fully succeeded, the app is published to your Cloudflare Worker. If anything fails, nothing is published and members see no update.
 3. Members see **"Update available"** in the app, or use **tap your initials › Check for updates**.
 4. They tap **Update › Download update**. The app gets a private download link that works for 10 minutes and opens it in the browser. When the download finishes, they tap **Open › Update**. They stay signed in.
 
 KickOff itself has no permission to install apps, so Play Protect has nothing to flag. Android only accepts an update signed with the same key as the installed app, so nobody can push a fake "update". Only signed-in, active members can get a download link.
+
+## Where to see the version on GitHub
+- **Actions** tab: open a **Build APK** run. The **Summary** page shows a table with the version (e.g. **2.1.21**, build 121), the branch, the commit, the file's SHA-256 and the signing certificate. On `main` it also says whether that version was published.
+- The download under **Artifacts** is named after the version, e.g. `KickOff-Manager-2.1.21`.
+- The version is set in `app/build.gradle`: `versionName "2.1." + buildNumber`, where the build number is the run number. To start 2.2, change `2.1.` to `2.2.` there.
+- In the app: tap your initials (top right). The account menu shows **App version**.
 
 ---
 

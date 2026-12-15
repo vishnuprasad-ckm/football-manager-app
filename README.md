@@ -24,7 +24,7 @@ A football league app for organisers, admins and players. League data lives in t
 
 ## Build the APK
 1. Fill in `app/src/main/assets/config.json` first (see [SETUP.md](SETUP.md), step 4).
-2. **GitHub:** push or upload the project. The **Build APK** workflow builds it, and you download **KickOff-Manager-APK** from the run's Artifacts.
+2. **GitHub:** push or upload the project. The **Build APK** workflow builds it, and you download **KickOff-Manager-<version>** from the run's Artifacts. The run's Summary page shows the version.
 3. **Android Studio:** choose **File › Open**, then **Build › Build APK(s)**.
 
 ## Updates
