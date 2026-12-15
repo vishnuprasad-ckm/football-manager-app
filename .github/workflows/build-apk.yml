@@ -16,7 +16,6 @@ jobs:
       version_name: ${{ steps.check.outputs.version_name }}
       version_code: ${{ steps.check.outputs.version_code }}
       apk_name: ${{ steps.check.outputs.apk_name }}
-      api_url: ${{ steps.check.outputs.api_url }}
       signed: ${{ steps.key.outputs.signed }}
     steps:
       - uses: actions/checkout@v6
@@ -104,7 +103,6 @@ jobs:
           echo "version_name=$NAME" >> "$GITHUB_OUTPUT"
           echo "version_code=$CODE" >> "$GITHUB_OUTPUT"
           echo "apk_name=$APK" >> "$GITHUB_OUTPUT"
-          echo "api_url=$API" >> "$GITHUB_OUTPUT"
           {
             echo "## KickOff Manager $NAME"
             echo ""
@@ -126,16 +124,23 @@ jobs:
           path: out/
           retention-days: 7
 
-  # Stage 2: only after stage 1 finished successfully, and only on the release branch,
-  # the app is published to your Worker so members see "Update available".
+  # Stage 2: only after stage 1 finished successfully. On the release branch the app is
+  # published to your Worker so members see "Update available"; on other branches this
+  # stage is a rehearsal that checks everything but uploads nothing.
   publish:
     needs: build
-    if: needs.build.outputs.signed == 'true' && github.ref_name == (vars.RELEASE_BRANCH || 'release/main')
+    if: needs.build.outputs.signed == 'true'
     runs-on: ubuntu-latest
     concurrency:
       group: publish-app
       cancel-in-progress: false
     steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: app/src/main/assets/config.json
+          sparse-checkout-cone-mode: false
+
       - uses: actions/download-artifact@v8
         with:
           name: KickOff-Manager-${{ needs.build.outputs.version_name }}
@@ -144,16 +149,22 @@ jobs:
       - name: Publish this version for in-app updates
         env:
           RELEASE_UPLOAD_KEY: ${{ secrets.RELEASE_UPLOAD_KEY }}
-          API: ${{ needs.build.outputs.api_url }}
           VERSION_CODE: ${{ needs.build.outputs.version_code }}
           VERSION_NAME: ${{ needs.build.outputs.version_name }}
           APK: ${{ needs.build.outputs.apk_name }}
+          RELEASE_BRANCH: ${{ vars.RELEASE_BRANCH || 'release/main' }}
         run: |
           if [ -z "$RELEASE_UPLOAD_KEY" ]; then
             echo "::notice::RELEASE_UPLOAD_KEY is not set, so this version was not published for in-app updates."
             echo "**Not published:** RELEASE_UPLOAD_KEY is not set." >> "$GITHUB_STEP_SUMMARY"; exit 0
           fi
+          API=$(jq -r '.apiUrl // ""' app/src/main/assets/config.json | sed 's#/*$##')
+          case "$API" in https://*) ;; *) echo "::error::apiUrl in app/src/main/assets/config.json must start with https://"; exit 1 ;; esac
           (cd out && sha256sum -c "$APK.sha256")
+          if [ "$GITHUB_REF_NAME" != "$RELEASE_BRANCH" ]; then
+            echo "::notice::Rehearsal only: $GITHUB_REF_NAME is not the release branch ($RELEASE_BRANCH), so $VERSION_NAME was not published."
+            echo "**Not published:** \`$GITHUB_REF_NAME\` is not the release branch (\`$RELEASE_BRANCH\`). Merge into it to publish." >> "$GITHUB_STEP_SUMMARY"; exit 0
+          fi
           STATUS=$(curl -sS -o publish.json -w '%{http_code}' -X PUT "$API/v1/app/upload" \
             -H "Authorization: Bearer $RELEASE_UPLOAD_KEY" \
             -H "X-Version-Code: $VERSION_CODE" -H "X-Version-Name: $VERSION_NAME" \
