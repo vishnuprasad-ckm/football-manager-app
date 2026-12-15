@@ -4,4 +4,6 @@ export { initializeAuth, indexedDBLocalPersistence, signInWithEmailAndPassword, 
   updatePassword, reauthenticateWithCredential, EmailAuthProvider } from 'firebase/auth';
 export { initializeFirestore, persistentLocalCache, persistentSingleTabManager, doc, getDoc, getDocs, collection,
   onSnapshot, updateDoc, setDoc, deleteField, serverTimestamp, terminate, clearIndexedDbPersistence,
-  addDoc, query, orderBy, limit, limitToLast, where, Timestamp } from 'firebase/firestore';
+  addDoc, query, orderBy, limit, limitToLast, where, Timestamp, persistentMultipleTabManager } from 'firebase/firestore';
+// Web version only: browser notifications (the Android app uses its own Firebase Messaging).
+export { getMessaging, getToken, deleteToken, isSupported as messagingSupported } from 'firebase/messaging';

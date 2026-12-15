@@ -16,6 +16,7 @@ A football league app for organisers, admins and players. League data lives in t
 - **Results:** scores, goal scorers, postponements and rescheduling. Changes appear on everyone's phone instantly.
 - **League table, form and top scorers,** updated automatically.
 - **League chat:** a chat for each league with @mentions, result reports that admins apply with one tap, and notifications. See [CHAT.md](CHAT.md).
+- **Web version for iPhone:** the same app as a Home Screen web app, with notifications, free on Cloudflare Pages. See [WEB.md](WEB.md).
 - **Sharing:** send schedules, results and the table to WhatsApp or SMS.
 - **Backups:** password-encrypted league backups. Older offline backups can be imported as a new league.
 - **Privacy and security:** server-side permission rules, admin actions checked by your own Worker, screenshot blocking, a private keyboard and no trackers. See [SECURITY.md](SECURITY.md).

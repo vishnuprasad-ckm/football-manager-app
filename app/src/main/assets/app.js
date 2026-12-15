@@ -327,6 +327,7 @@ function renderScreen(){
     h=screenBox('<div class="logo">⚙️</div><h2 class="authh">Almost there</h2><p class="muted">This copy of the app isn’t connected to your Firebase project yet. Fill in <b>app/src/main/assets/config.json</b> and rebuild. The steps are in <b>firebase/SETUP.md</b>.</p>');
   } else if(st==='login'){
     h=screenBox('<img class="logo" src="logo.webp" alt=""><h2 class="authh">KickOff Manager</h2><p class="muted">Sign in with the username and password your league admin gave you.</p>'+
+      (WEB_APP && isIOS() && !isStandalone() ? '<div class="card notif" style="text-align:left"><b>📲 On iPhone? Add KickOff to your Home Screen first</b><div class="muted small">Tap the <b>Share</b> button (the square with an arrow), then <b>Add to Home Screen</b>. Open KickOff from the new icon and sign in there. It then works like an app, with notifications.</div></div>' : '')+
       '<form id="loginForm" novalidate><label class="f"><span>Username</span><input class="in" id="lgUser" autocapitalize="none" autocomplete="username" spellcheck="false" maxlength="20"></label>'+
       '<label class="f"><span>Password</span><input class="in" id="lgPass" type="password" autocomplete="current-password" maxlength="128"></label>'+
       '<button class="btn primary block" id="lgGo" type="submit">Sign in</button></form>'+
@@ -418,7 +419,7 @@ function accountSheet(){
     '<div class="list">'+
       (session.state==='ready'?'<div class="item" data-act="switchLeague"><span>🏟️</span><div class="grow">Switch league<div class="muted small">'+esc(S?S.league.name:'')+'</div></div><span class="muted">›</span></div>':'')+
       '<div class="item" data-act="changePassword"><span>🔑</span><div class="grow">Change password</div><span class="muted">›</span></div>'+
-      (pushOK()?'<div class="item" data-act="enableNotif"><span>🔔</span><div class="grow">Notifications<div class="muted small">'+(notifStatus()==='granted'?'On for this phone':'Off · tap to turn on')+'</div></div><span class="muted">›</span></div>':'')+
+      ((pushOK() || notifStatus()==='install')?'<div class="item" data-act="enableNotif"><span>🔔</span><div class="grow">Notifications<div class="muted small">'+esc(notifStatusText())+'</div></div><span class="muted">›</span></div>':'')+
       (canSelfUpdate()?'<div class="item" data-act="checkUpdate"><span>⬆️</span><div class="grow">Check for updates<div class="muted small">'+(updateInfo?'Version '+esc(updateInfo.versionName)+' is available':'Installed: '+esc(appVersion()))+'</div></div><span class="muted">›</span></div>':'')+
       (isSuper()?superItems():'')+
     '</div>'+securitySection()+
@@ -1006,14 +1007,49 @@ function toggleMute(){
 }
 
 /* ---------- notifications on this phone ---------- */
-var pushSent='', openChatFor=null;
-function pushOK(){ try{ return NATIVE && typeof AndroidBridge.pushAvailable==='function' && !!AndroidBridge.pushAvailable(); }catch(e){ return false; } }
-function notifStatus(){ try{ return pushOK() ? String(AndroidBridge.notificationStatus()) : 'unavailable'; }catch(e){ return 'unavailable'; } }
+// Two ways in: the Android app (AndroidBridge), or in the web version the browser's own
+// notifications through Firebase Cloud Messaging (Home Screen web app on iPhone, or any modern browser).
+var pushSent='', openChatFor=null, swReg=null, DEVICE_KEY='kickoff-device-id';
+var WEB_APP = !NATIVE && !!document.querySelector('meta[name="kickoff-web"]');
+var VAPID_RE=/^[A-Za-z0-9_-]{80,100}$/, ID_RE=/^[A-Za-z0-9]{1,40}$/;
+function isIOS(){ return /iPad|iPhone|iPod/.test(navigator.userAgent||'') || (navigator.platform==='MacIntel' && navigator.maxTouchPoints>1); }
+function isStandalone(){ try{ return (window.matchMedia && matchMedia('(display-mode: standalone)').matches) || navigator.standalone===true; }catch(e){ return false; } }
+function webPushReady(){
+  return WEB_APP && !!swReg && !!(CFG && CFG.web && VAPID_RE.test(CFG.web.vapidKey||'')) && ('PushManager' in window) && ('Notification' in window) && !!(Cloud && Cloud.webPushToken);
+}
+function pushOK(){
+  if(NATIVE){ try{ return typeof AndroidBridge.pushAvailable==='function' && !!AndroidBridge.pushAvailable(); }catch(e){ return false; } }
+  return webPushReady();
+}
+// granted | off | blocked | install (iPhone: open it from the Home Screen first) | unavailable
+function notifStatus(){
+  if(NATIVE){ try{ return pushOK() ? String(AndroidBridge.notificationStatus()) : 'unavailable'; }catch(e){ return 'unavailable'; } }
+  if(WEB_APP && isIOS() && !isStandalone()) return 'install';
+  if(!webPushReady()) return 'unavailable';
+  return Notification.permission==='granted' ? 'granted' : Notification.permission==='denied' ? 'blocked' : 'off';
+}
+function notifStatusText(){
+  var st=notifStatus();
+  return st==='granted' ? 'On for this phone' : st==='install' ? 'Add KickOff to your Home Screen first' : st==='blocked' ? 'Blocked in this phone’s settings' : 'Off · tap to turn on';
+}
+function deviceId(){
+  if(NATIVE){ try{ return String(AndroidBridge.getDeviceId()||''); }catch(e){ return ''; } }
+  var id=''; try{ id=localStorage.getItem(DEVICE_KEY)||''; }catch(e){}
+  if(!/^[a-z0-9]{20}$/.test(id)){
+    var abc='abcdefghijklmnopqrstuvwxyz0123456789', r=new Uint8Array(20); crypto.getRandomValues(r); id='';
+    for(var i=0;i<20;i++) id+=abc.charAt(r[i]%36);
+    try{ localStorage.setItem(DEVICE_KEY,id); }catch(e){}
+  }
+  return id;
+}
 function notifPromptHTML(){
-  if(notifStatus()!=='off') return '';
+  var st=notifStatus(); if(st!=='off' && st!=='install') return '';
   var d=0; try{ d=Number(localStorage.getItem(NOTIF_PROMPT_KEY))||0; }catch(e){}
   if(d && Date.now()-d < 14*86400000) return '';
-  return '<div class="card notif"><b>🔔 Turn on notifications</b><div class="muted small">Find out about new versions of the app and when someone @mentions you'+(canEdit()?' or reports a result':'')+', even when the app is closed.</div>'+
+  if(st==='install') return '<div class="card notif"><b>📲 Add KickOff to your Home Screen</b><div class="muted small">In Safari, tap the <b>Share</b> button (the square with an arrow), then <b>Add to Home Screen</b>. '+
+    'Open KickOff from the new icon and sign in there. It then works like an app, and you can turn on notifications.</div>'+
+    '<div class="btns"><button class="btn sm ghost" data-act="laterNotif">Not now</button></div></div>';
+  return '<div class="card notif"><b>🔔 Turn on notifications</b><div class="muted small">Find out '+(NATIVE?'about new versions of the app and ':'')+'when someone @mentions you'+(canEdit()?' or reports a result':'')+', even when the app is closed.</div>'+
     '<div class="btns"><button class="btn sm primary" data-act="enableNotif">Turn on</button><button class="btn sm ghost" data-act="laterNotif">Not now</button></div></div>';
 }
 function devTime(d){ var u=d && d.updatedAt; return u && u.toMillis ? u.toMillis() : (Number(u)||0); }
@@ -1021,30 +1057,52 @@ function registerDevice(token){
   if(!pushOK() || !session.user || !session.profile || session.profile.disabled) return;
   token=String(token||'');
   if(token.length<20 || token.length>4096 || !/^[A-Za-z0-9:_-]+$/.test(token)) return;
-  var id=''; try{ id=String(AndroidBridge.getDeviceId()||''); }catch(e){}
+  var id=deviceId();
   if(!/^[a-z0-9]{20}$/.test(id)) return;
   var devs=session.profile.devices||{};
   if((devs[id] && devs[id].token===token) || pushSent===id+':'+token) return;
   pushSent=id+':'+token;
   var others=Object.keys(devs).filter(function(k){ return k!==id && /^[A-Za-z0-9_-]{1,64}$/.test(k); }), drop=null;
   if(!devs[id] && Object.keys(devs).length>=5) drop=others.sort(function(a,b){ return devTime(devs[a])-devTime(devs[b]); })[0]||null;
-  Cloud.setDevice(session.user.uid, id, token, drop).catch(function(){ pushSent=''; });
+  Cloud.setDevice(session.user.uid, id, token, drop, NATIVE?'android':'web').catch(function(){ pushSent=''; });
 }
 function syncPush(){
   if(!pushOK() || !session.user || !session.profile || notifStatus()!=='granted') return;
-  var t=''; try{ t=String(AndroidBridge.getPushToken()||''); }catch(e){}
-  if(t) registerDevice(t);   // a fresh token also arrives through window.onPushToken
+  if(NATIVE){
+    var t=''; try{ t=String(AndroidBridge.getPushToken()||''); }catch(e){}
+    if(t) registerDevice(t);   // a fresh token also arrives through window.onPushToken
+    return;
+  }
+  Cloud.webPushToken(CFG.web.vapidKey, swReg).then(function(t){ if(t) registerDevice(t); }, function(){});
+}
+function askNotifications(){
+  if(NATIVE){ try{ AndroidBridge.requestNotifications(); }catch(e){} return; }
+  var st=notifStatus();
+  if(st==='install'){ toast('First add KickOff to your Home Screen: Share › Add to Home Screen'); return; }
+  if(st==='blocked'){ toast(isIOS() ? 'Notifications are blocked. Turn them on in Settings › Notifications › KickOff.' : 'Notifications are blocked for this site. Allow them in your browser’s site settings.'); return; }
+  if(!webPushReady()){ toast('Notifications aren’t available in this browser'); return; }
+  try{
+    Promise.resolve(Notification.requestPermission()).then(function(p){ window.onNotificationPermission(p==='granted'); }, function(){ window.onNotificationPermission(false); });
+  }catch(e){ window.onNotificationPermission(false); }
 }
 function forgetThisPhone(){
   if(!pushOK() || !session.user) return Promise.resolve();
-  var id=''; try{ id=String(AndroidBridge.getDeviceId()||''); }catch(e){}
-  try{ AndroidBridge.deletePushToken(); }catch(e){}
+  var id=deviceId();
+  if(NATIVE){ try{ AndroidBridge.deletePushToken(); }catch(e){} }
+  else if(Cloud.deleteWebPushToken) Cloud.deleteWebPushToken().catch(function(){});
   pushSent='';
   if(!id || !(session.profile && session.profile.devices && session.profile.devices[id])) return Promise.resolve();
   return Promise.race([Cloud.removeDevice(session.user.uid, id).catch(function(){}), new Promise(function(r){ setTimeout(r,3000); })]);
 }
 function tellActiveChat(){ try{ if(NATIVE && AndroidBridge.setActiveChat) AndroidBridge.setActiveChat(session.state==='ready' && view==='chat' && session.leagueId ? session.leagueId : ''); }catch(e){} }
-function takeOpenLeague(){ try{ var v=(NATIVE && AndroidBridge.consumeOpenLeague) ? String(AndroidBridge.consumeOpenLeague()||'') : ''; return /^[A-Za-z0-9]{1,40}$/.test(v) ? v : ''; }catch(e){ return ''; } }
+function takeOpenLeague(){
+  if(NATIVE){ try{ var v=AndroidBridge.consumeOpenLeague ? String(AndroidBridge.consumeOpenLeague()||'') : ''; return ID_RE.test(v) ? v : ''; }catch(e){ return ''; } }
+  try{   // web: a tapped notification opens /?chat=<league>
+    var q=new URLSearchParams(location.search).get('chat')||'';
+    if(q) history.replaceState(null, '', location.pathname);
+    return ID_RE.test(q) ? q : '';
+  }catch(e){ return ''; }
+}
 function routeToChat(id){
   if(!session.profile || session.profile.mustChangePassword) { openChatFor=id; return; }
   if(session.leagueId===id && session.state==='ready'){ closeAllSheets(); go('chat'); return; }
@@ -1054,18 +1112,32 @@ window.onPushToken=function(t){ registerDevice(t); };
 window.onOpenLeagueChat=function(){ var id=takeOpenLeague(); if(id) routeToChat(id); };
 window.onNotificationPermission=function(granted){
   if(granted){ syncPush(); toast('Notifications are on'); }
-  else toast('Notifications are off. You can turn them on in Android settings.');
+  else toast(NATIVE ? 'Notifications are off. You can turn them on in Android settings.' : 'Notifications are off. You can allow them later in your settings.');
   if(session.state==='ready' && view==='chat' && $('#chatRoot')) refreshChat();
   else if(session.state==='ready' && !sheets.length) render();
 };
+// Web version: the service worker starts the app offline and shows notifications.
+if(WEB_APP && 'serviceWorker' in navigator){
+  navigator.serviceWorker.register('/sw.js').then(function(r){
+    swReg=r;
+    if(session.state==='ready'){ syncPush(); if(!sheets.length) render(); }
+  }, function(){});
+  navigator.serviceWorker.addEventListener('message', function(e){
+    var d=e.data||{};
+    if(d.type==='openChat' && ID_RE.test(d.leagueId||'')) routeToChat(d.leagueId);
+  });
+}
 
 /* ---------- Firebase adapter ---------- */
 function firebaseCloud(cfg){
   var F=window.FirebaseSDK;
-  var app=F.initializeApp({apiKey:cfg.firebase.apiKey, authDomain:cfg.firebase.authDomain, projectId:cfg.firebase.projectId, appId:cfg.firebase.appId});
+  var app=F.initializeApp({apiKey:cfg.firebase.apiKey, authDomain:cfg.firebase.authDomain, projectId:cfg.firebase.projectId, appId:cfg.firebase.appId,
+    messagingSenderId:cfg.firebase.messagingSenderId || (cfg.android && cfg.android.senderId) || undefined});
+  var messaging=null;
   var auth=F.initializeAuth(app,{persistence:F.indexedDBLocalPersistence});
   var db;
-  try{ db=F.initializeFirestore(app,{localCache:F.persistentLocalCache({tabManager:F.persistentSingleTabManager()})}); }
+  // Android: one app window. Web: the app may be open in several tabs.
+  try{ db=F.initializeFirestore(app,{localCache:F.persistentLocalCache({tabManager:NATIVE?F.persistentSingleTabManager():F.persistentMultipleTabManager()})}); }
   catch(e){ db=F.initializeFirestore(app,{}); }
   var DELETE={__delete:true};
   function emailOf(u){ return u+'@'+cfg.firebase.projectId+'.firebaseapp.com'; }
@@ -1106,10 +1178,20 @@ function firebaseCloud(cfg){
     },
     updateMessage:function(lid,mid,up){ return F.updateDoc(F.doc(db,'leagues',lid,'messages',mid), up); },
     setMuted:function(uid,lid,on){ var u={}; u['muted.'+lid]=on?true:F.deleteField(); return F.updateDoc(F.doc(db,'users',uid),u); },
-    setDevice:function(uid,devId,token,drop){
-      var u={}; u['devices.'+devId]={token:token, platform:'android', updatedAt:F.serverTimestamp()};
+    setDevice:function(uid,devId,token,drop,platform){
+      var u={}; u['devices.'+devId]={token:token, platform:platform==='web'?'web':'android', updatedAt:F.serverTimestamp()};
       if(drop) u['devices.'+drop]=F.deleteField();
       return F.updateDoc(F.doc(db,'users',uid),u);
+    },
+    webPushToken:function(vapidKey, reg){
+      return Promise.resolve(F.messagingSupported()).then(function(ok){
+        if(!ok) return '';
+        messaging=messaging||F.getMessaging(app);
+        return F.getToken(messaging,{vapidKey:vapidKey, serviceWorkerRegistration:reg});
+      });
+    },
+    deleteWebPushToken:function(){
+      return Promise.resolve(F.messagingSupported()).then(function(ok){ if(!ok) return; messaging=messaging||F.getMessaging(app); return F.deleteToken(messaging); });
     },
     removeDevice:function(uid,devId){ var u={}; u['devices.'+devId]=F.deleteField(); return F.updateDoc(F.doc(db,'users',uid),u); },
     idToken:function(){ var u=auth.currentUser; return u ? u.getIdToken() : Promise.reject(new Error('signed out')); },
@@ -1881,7 +1963,7 @@ var actions={
   editDisputed:function(d){ editDisputed(d.id); },
   resolveDispute:function(d){ resolveDispute(d.id); },
   toggleMute:function(){ toggleMute(); },
-  enableNotif:function(){ closeAllSheets(); if(notifStatus()==='granted'){ syncPush(); toast('Notifications are already on for this phone'); return; } try{ AndroidBridge.requestNotifications(); }catch(e){} },
+  enableNotif:function(){ closeAllSheets(); if(notifStatus()==='granted'){ syncPush(); toast('Notifications are already on for this phone'); return; } askNotifications(); },
   laterNotif:function(){ try{ localStorage.setItem(NOTIF_PROMPT_KEY, String(Date.now())); }catch(e){} if($('#chatTop')) $('#chatTop').innerHTML=chatTopHTML(); else render(); },
   retry:function(){ location.reload(); }
 };
