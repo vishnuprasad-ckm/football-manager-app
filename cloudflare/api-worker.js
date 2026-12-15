@@ -615,6 +615,8 @@ const ACTIONS = {
           token: j.token,
           data: { kind: j.kind, leagueId, messageId, title: titles[j.kind].slice(0, 120), body: bodyFor(j.kind).slice(0, 240) },
           android: { priority: 'HIGH', ttl: '86400s' },
+          // web version (Home Screen web app on iPhone, browsers): delivered at once, kept up to a day
+          webpush: { headers: { Urgency: 'high', TTL: '86400' } },
         },
       });
       if (r.ok) { sent++; return; }

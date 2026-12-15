@@ -47,6 +47,9 @@ Admins **can't** make anyone an admin, change or remove other admins, reset an a
 - **Lock screen:** notification text is hidden on the lock screen, and notifications carry only the league and message IDs, a title and a short preview.
 - **Phone registrations:** each phone's notification address is kept in your own account record (5 phones at most). It's removed when you sign out, and also when an admin resets your password or disables your account.
 
+## Web version
+The web version (WEB.md) is protected by the same database rules and Worker checks. Its security headers (`web/_headers`) restrict it to Firebase and your Worker, block framing, and keep it out of search engines. It can't block screenshots or offer the fingerprint lock, and sign-in is stored in that phone's browser. Notification registrations are removed on sign-out, as on Android.
+
 ## What you need to do
 1. **Keep the service-account JSON and `SETUP_KEY` secret.** Never commit them to GitHub, and delete the JSON file after pasting it into Cloudflare.
 2. **Delete `SETUP_KEY`** from Cloudflare after creating the super admin.
