@@ -709,6 +709,10 @@ function cleanMsg(x){
     mentions:Array.isArray(x.mentions)?x.mentions.filter(function(u){ return typeof u==='string'; }).slice(0,20):[],
     t:Number(x.t)||0, pending:!!x.pending };
 }
+// Special mentions: "all" is written @everyone, "admins" is written @admins.
+function mentionLabel(u){ return u==='all' ? 'everyone' : u==='admins' ? 'admins' : memberName(u); }
+function leagueAdmins(){ var mem=(session.doc&&session.doc.members)||{}; return Object.keys(mem).filter(function(u){ return mem[u].role==='admin'; }); }
+function mentionsMe(m, me){ return m.mentions.indexOf(me)>=0 || m.mentions.indexOf('all')>=0 || (m.mentions.indexOf('admins')>=0 && leagueAdmins().indexOf(me)>=0); }
 function memberName(u){ var m=session.doc && session.doc.members && session.doc.members[u]; return m ? (cleanStr(m.displayName||m.username,50)) : ''; }
 function myChatName(){ var p=session.profile||{}; return cleanStr(p.displayName||p.username,50)||'Member'; }
 function findMsg(id){ for(var i=0;i<chatMsgs.length;i++) if(chatMsgs[i].id===id) return chatMsgs[i]; return null; }
@@ -742,7 +746,7 @@ function dayLabel(t){
 function resultLine(r){ var f=r && fixture(r.fixtureId); return f ? tname(f.homeId)+' '+r.homeGoals+'–'+r.awayGoals+' '+tname(f.awayId) : 'A match that was removed'; }
 function msgTextHTML(m){
   var h=esc(m.text);
-  m.mentions.map(memberName).filter(Boolean).sort(function(a,b){ return b.length-a.length; }).forEach(function(n){
+  m.mentions.map(mentionLabel).filter(Boolean).sort(function(a,b){ return b.length-a.length; }).forEach(function(n){
     var tok=esc('@'+n); h=h.split(tok).join('\u0001'+tok+'\u0002');
   });
   return h.replace(/\u0001/g,'<b class="mention">').replace(/\u0002/g,'</b>');
@@ -757,7 +761,7 @@ function isMyMatchReport(m, me){
 }
 function msgHTML(m, me){
   var mine=m.uid===me, mymatch=m.type==='result' && !m.deleted && isMyMatchReport(m, me);
-  var cls='msg'+(mine?' mine':'')+((!mine && m.mentions.indexOf(me)>=0) || mymatch ? ' tagged' : '');
+  var cls='msg'+(mine?' mine':'')+((!mine && mentionsMe(m, me)) || mymatch ? ' tagged' : '');
   if(m.deleted) return '<div class="'+cls+'"><div class="bub gone">Message removed</div></div>';
   var body, admin=canEdit() && !m.pending, id=esc(m.id);
   if(m.type==='result'){
@@ -800,7 +804,7 @@ function chatTopHTML(){
 function chatView(){
   return '<div id="chatRoot" data-league="'+esc(session.leagueId)+'"><div id="chatTop">'+chatTopHTML()+'</div><div id="chatList" class="chatlist">'+chatListHTML()+'</div></div>'+
     '<div class="composer"><button class="cbtn" data-act="reportResult" aria-label="Report a result">⚽</button><button class="cbtn" data-act="mentionPick" aria-label="Mention someone">@</button>'+
-    '<textarea id="chatText" class="in" rows="1" maxlength="1000" placeholder="Message" aria-label="Message"></textarea><button class="cbtn send" data-act="sendChat" aria-label="Send">➤</button></div>';
+    '<textarea id="chatText" class="in" rows="1" maxlength="1000" placeholder="Message · @ to mention" aria-label="Message"></textarea><button class="cbtn send" data-act="sendChat" aria-label="Send">➤</button></div>';
 };
 function nearBottom(){ return window.innerHeight+window.scrollY >= document.documentElement.scrollHeight-160; }
 function scrollChatBottom(){ window.scrollTo(0, document.documentElement.scrollHeight); }
@@ -846,12 +850,12 @@ function postMessage(m){
 function sendChat(){
   var ta=$('#chatText'); if(!ta) return;
   var text=chatText(ta.value); if(!text) return;
-  var mentions=chatMentions.filter(function(u,i,a){ var n=memberName(u); return a.indexOf(u)===i && n && text.indexOf('@'+n)>=0; }).slice(0,20);
+  var mentions=chatMentions.filter(function(u,i,a){ var n=mentionLabel(u); return a.indexOf(u)===i && n && text.indexOf('@'+n)>=0; }).slice(0,20);
   ta.value=''; chatDraft=''; chatMentions=[]; autoGrow(ta);
   postMessage({type:'text', text:text, mentions:mentions, status:'none'}).catch(function(){});
 }
 function insertMention(u, atPos){
-  var ta=$('#chatText'), name=memberName(u); if(!ta || !name) return;
+  var ta=$('#chatText'), name=mentionLabel(u); if(!ta || !name) return;
   var v=ta.value, typed=(typeof atPos==='number' && v.charAt(atPos)==='@');
   var pos=typed ? atPos : (ta.selectionStart!=null ? ta.selectionStart : v.length);
   var before=v.slice(0,pos), after=v.slice(typed?pos+1:pos), ins='@'+name+' ';
@@ -861,14 +865,19 @@ function insertMention(u, atPos){
 }
 function mentionPicker(atPos){
   var me=session.user.uid, mem=(session.doc&&session.doc.members)||{};
-  var list=Object.keys(mem).filter(function(u){ return u!==me && memberName(u); }).map(function(u){ return {uid:u, name:memberName(u), user:cleanStr(mem[u].username,20)}; })
+  var list=Object.keys(mem).filter(function(u){ return u!==me && memberName(u); }).map(function(u){ return {uid:u, name:memberName(u), user:'@'+cleanStr(mem[u].username,20)+(mem[u].role==='admin'?' · admin':'')}; })
     .sort(function(a,b){ return a.name.localeCompare(b.name); });
   if(!list.length){ toast('No one else is in this league yet'); return; }
+  var admins=leagueAdmins().filter(function(u){ return u!==me; });
+  var special=[{uid:'all', name:'everyone', user:'All '+list.length+' member'+(list.length===1?'':'s')+' of this league', icon:'📣', keys:'everyone all'}];
+  if(admins.length) special.push({uid:'admins', name:'admins', user:'The league admin'+(admins.length===1?'':'s')+' ('+admins.length+')', icon:'🛡️', keys:'admins admin'});
+  list=special.concat(list);
   openSheet('<h3>Mention someone</h3><input class="in search" id="mpq" placeholder="Search names" autocomplete="off"><div class="list" id="mpl"></div>',function(el){
     function draw(q){
       q=String(q||'').toLowerCase().trim();
-      var rows=list.filter(function(x){ return !q || x.name.toLowerCase().indexOf(q)>=0 || x.user.indexOf(q)>=0; }).slice(0,60);
-      el.querySelector('#mpl').innerHTML = rows.length ? rows.map(function(x){ return '<div class="item" data-u="'+esc(x.uid)+'"><div class="avatar" style="background:#1e5a3c">'+esc(initials(x.name))+'</div><div class="grow">'+esc(x.name)+'<div class="muted small">@'+esc(x.user)+'</div></div></div>'; }).join('') : '<div class="muted small">No one matches.</div>';
+      var rows=list.filter(function(x){ return !q || x.name.toLowerCase().indexOf(q)>=0 || x.user.toLowerCase().indexOf(q)>=0 || (x.keys && x.keys.indexOf(q)>=0); }).slice(0,62);
+      el.querySelector('#mpl').innerHTML = rows.length ? rows.map(function(x){
+        return '<div class="item" data-u="'+esc(x.uid)+'"><div class="avatar" style="background:'+(x.icon?'#2a4f7a':'#1e5a3c')+'">'+(x.icon?x.icon:esc(initials(x.name)))+'</div><div class="grow">'+(x.icon?'<b>@'+esc(x.name)+'</b>':esc(x.name))+'<div class="muted small">'+esc(x.user)+'</div></div></div>'; }).join('') : '<div class="muted small">No one matches.</div>';
     }
     draw('');
     el.querySelector('#mpq').oninput=function(){ draw(this.value); };

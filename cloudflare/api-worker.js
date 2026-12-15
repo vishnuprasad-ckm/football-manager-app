@@ -578,7 +578,8 @@ const ACTIONS = {
       const u = users['users/' + uid];
       if (!u || u.disabled) continue;
       let kind = null;
-      if (mentions.has(uid)) kind = 'mention';
+      // @everyone reaches every member, @admins the league admins (both even if they muted the chat)
+      if (mentions.has(uid) || mentions.has('all') || (mentions.has('admins') && lg.members[uid].role === 'admin')) kind = 'mention';
       else if (isDispute && report && (lg.members[uid].role === 'admin' || uid === report.uid)) kind = 'dispute';
       else if (isResult && lg.members[uid].role === 'admin') kind = 'result';
       else if (isResult && opponents.has(uid)) kind = 'opponent';
@@ -594,7 +595,7 @@ const ACTIONS = {
     const send = jobs.slice(0, MAX_PUSH);
     const disputeLine = report ? line(report.result) : 'a reported result';
     const titles = {
-      mention: author + ' mentioned you · ' + leagueName,
+      mention: author + (mentions.has('all') ? ' mentioned everyone · ' : ' mentioned you · ') + leagueName,
       result: 'Result reported · ' + leagueName,
       opponent: byTeam + ' reported your match · ' + leagueName,
       dispute: 'Result disputed · ' + leagueName,
