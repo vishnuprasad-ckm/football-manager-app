@@ -5,5 +5,10 @@
     "projectId": "kickoffmanager-c59ae",
     "appId": "1:619910613311:web:291caf17f4f341c0762b8a"
   },
-  "apiUrl": "https://kickoff-api.vishnuprasad-m.workers.dev"
+  "apiUrl": "https://kickoff-api.vishnuprasad-m.workers.dev",
+  "android": {
+    "appId": "1:619910613311:android:eab8f82568ffd7cd762b8a",
+    "apiKey": "AIzaSyCB496p09c8bbliwVgiGE0lJ7RtM5dJRCY",
+    "senderId": "619910613311"
+  }
 }

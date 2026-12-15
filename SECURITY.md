@@ -42,6 +42,7 @@ Admins **can't** make anyone an admin, change or remove other admins, reset an a
 - **What a message can contain:** the rules check every new message. It must carry the sender's own account, the server's clock time and short text, and it can't be pre-approved.
 - **Editing and deleting:** messages can't be edited or truly deleted. Authors can blank their own message. Admins can blank any message and mark result reports as applied or dismissed. Nobody can rewrite what someone else said.
 - **Result reports:** a member's report changes nothing by itself. Only an admin's **Apply** writes the score, through the normal permission checks.
+- **Disputes:** the database rules accept a dispute only as a reply to a real result report in the same league, about the same match, and never on your own report. A dispute changes nothing by itself: only an admin applies a score.
 - **Who triggers notifications:** only the Worker sends them, and only for the sender's own message, once, and within 15 minutes. It notifies only people in that league, skips disabled accounts and sends to at most 40 phones per message.
 - **Lock screen:** notification text is hidden on the lock screen, and notifications carry only the league and message IDs, a title and a short preview.
 - **Phone registrations:** each phone's notification address is kept in your own account record (5 phones at most). It's removed when you sign out, and also when an admin resets your password or disables your account.

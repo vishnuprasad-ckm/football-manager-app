@@ -7,6 +7,7 @@ import android.content.Context;
 
 import com.google.firebase.FirebaseApp;
 import com.google.firebase.FirebaseOptions;
+import com.google.firebase.messaging.FirebaseMessaging;
 
 import org.json.JSONObject;
 
@@ -27,6 +28,7 @@ public class KickOffApp extends Application {
     private static final Pattern SENDER = Pattern.compile("^[0-9]{5,20}$");
     private static final Pattern PROJECT = Pattern.compile("^[a-z0-9-]{4,40}$");
 
+    static final String UPDATE_TOPIC = "app-updates";
     static volatile boolean pushReady = false;
 
     @Override
@@ -47,6 +49,8 @@ public class KickOffApp extends Application {
                         .setApplicationId(appId).setApiKey(apiKey).setGcmSenderId(sender).setProjectId(project).build());
             }
             pushReady = true;
+            // "Update available" pushes go to every installed copy of the app.
+            FirebaseMessaging.getInstance().subscribeToTopic(UPDATE_TOPIC);
         } catch (Exception ignored) {
             pushReady = false;
         }
@@ -74,12 +78,15 @@ public class KickOffApp extends Application {
         if (nm == null) return;
         NotificationChannel mentions = new NotificationChannel("mentions", "Mentions", NotificationManager.IMPORTANCE_HIGH);
         mentions.setDescription("When someone @mentions you in a league chat");
-        NotificationChannel results = new NotificationChannel("results", "Result reports", NotificationManager.IMPORTANCE_HIGH);
-        results.setDescription("When a member reports a match result (admins)");
+        NotificationChannel results = new NotificationChannel("results", "Match results", NotificationManager.IMPORTANCE_HIGH);
+        results.setDescription("Match results reported for your team, and disputed results");
         NotificationChannel messages = new NotificationChannel("messages", "League chat", NotificationManager.IMPORTANCE_DEFAULT);
         messages.setDescription("New messages in your league chats");
         nm.createNotificationChannel(mentions);
         nm.createNotificationChannel(results);
         nm.createNotificationChannel(messages);
+        NotificationChannel updates = new NotificationChannel("updates", "App updates", NotificationManager.IMPORTANCE_DEFAULT);
+        updates.setDescription("When a new version of KickOff Manager is ready");
+        nm.createNotificationChannel(updates);
     }
 }
