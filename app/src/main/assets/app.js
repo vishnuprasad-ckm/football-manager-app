@@ -78,11 +78,12 @@ function sanitizeState(d){
 var CFG=null, Cloud=null;
 var session={state:'loading', user:null, profile:null, leagues:null, leagueId:null, doc:null, contacts:{}, error:''};
 var synced=null;          // last league state seen from / written to the cloud (saves send only the difference)
+var unsubMessages=null, chatMsgs=[], chatDraft='', chatMentions=[], chatScrollNext=false;
 var unsubLeague=null, unsubContacts=null, unsubProfile=null, pendingRender=false, pendingImport=null;
 var USERNAME_RE=/^[a-z0-9][a-z0-9._]{2,19}$/;
 var LAST_LEAGUE_KEY='kickoff-last-league';
 
-function appVersion(){ try{ if(NATIVE && AndroidBridge.getAppVersion){ var v=String(AndroidBridge.getAppVersion()||''); if(/^[0-9][0-9A-Za-z.\- ]{0,30}$/.test(v)) return v; } }catch(e){} return '2.0'; }
+function appVersion(){ try{ if(NATIVE && AndroidBridge.getAppVersion){ var v=String(AndroidBridge.getAppVersion()||''); if(/^[0-9][0-9A-Za-z.\- ]{0,30}$/.test(v)) return v; } }catch(e){} return '2.1'; }
 function isSuper(){ return !!(session.profile && session.profile.role==='superadmin' && !session.profile.disabled); }
 function myLeagueRole(){ var m=session.doc&&session.doc.members&&session.user&&session.doc.members[session.user.uid]; return m?m.role:null; }
 function canEdit(){ return isSuper() || myLeagueRole()==='admin'; }
@@ -147,6 +148,8 @@ function saveFailed(e){
 function closeLeague(){
   if(unsubLeague){ try{ unsubLeague(); }catch(e){} unsubLeague=null; }
   if(unsubContacts){ try{ unsubContacts(); }catch(e){} unsubContacts=null; }
+  if(unsubMessages){ try{ unsubMessages(); }catch(e){} unsubMessages=null; }
+  chatMsgs=[]; chatDraft=''; chatMentions=[];
   session.leagueId=null; session.doc=null; session.contacts={}; S=null; synced=null;
 }
 function openLeague(id){
@@ -163,6 +166,11 @@ function openLeague(id){
     if(!admin && unsubContacts){ unsubContacts(); unsubContacts=null; session.contacts={}; }
     applyRemote();
   }, function(){ if(session.leagueId===id) leagueGone(); });
+  if(Cloud.watchMessages) unsubMessages=Cloud.watchMessages(id, function(list){
+    if(session.leagueId!==id) return;
+    chatMsgs=(list||[]).map(cleanMsg).filter(Boolean).sort(function(a,b){ return a.t-b.t; });
+    onChatUpdate();
+  }, function(){});
 }
 function leagueGone(){
   toast('This league isn’t available to you');
@@ -177,7 +185,13 @@ function applyRemote(){
     imp.league.name=S.league.name; imp.league.season=S.league.season;
     S=imp; save(); toast('Backup imported: '+S.teams.length+' teams, '+S.members.length+' players');
   }
-  if(session.state!=='ready'){ session.state='ready'; if(Date.now()-updateCheckedAt>6*3600*1000) setTimeout(function(){ checkForUpdate(false); },1500); }
+  if(session.state!=='ready'){
+    session.state='ready';
+    if(Date.now()-updateCheckedAt>6*3600*1000) setTimeout(function(){ checkForUpdate(false); },1500);
+    setTimeout(syncPush, 800);
+    if(openChatFor===session.leagueId){ view='chat'; navStack=[]; }
+    openChatFor=null;
+  }
   if(view==='team' && !team(param)) { view='teams'; navStack=[]; }
   if(view==='member' && !member(param)) { view='more'; navStack=[]; }
   if(sheets.length) pendingRender=true; else render();
@@ -216,7 +230,9 @@ function onAuthChanged(user){
   }, function(){ session.state='noprofile'; render(); });
 }
 function enterLeagues(){
-  var ids=session.profile.leagues||[], last=null;
+  var ids=session.profile.leagues||[], last=null, want=takeOpenLeague()||openChatFor;
+  if(want && (ids.indexOf(want)>=0 || isSuper())){ openChatFor=want; openLeague(want); return; }
+  openChatFor=null;
   try{ last=localStorage.getItem(LAST_LEAGUE_KEY); }catch(e){}
   if(last && (ids.indexOf(last)>=0 || isSuper())){ openLeague(last); return; }
   if(ids.length===1 && !isSuper()){ openLeague(ids[0]); return; }
@@ -235,9 +251,10 @@ function loadLeagueList(){
   });
 }
 function signOutNow(){
+  var forget=forgetThisPhone();          // this phone stops getting this account's notifications
   closeLeague(); closeAllSheets();
-  try{ localStorage.removeItem(LAST_LEAGUE_KEY); }catch(e){}
-  Promise.resolve(Cloud && Cloud.signOut()).catch(function(){});
+  try{ localStorage.removeItem(LAST_LEAGUE_KEY); localStorage.removeItem(CHAT_SEEN_KEY); }catch(e){}
+  forget.then(function(){ return Cloud && Cloud.signOut(); }).catch(function(){});
 }
 
 /* ---------- in-app updates ---------- */
@@ -391,6 +408,7 @@ function accountSheet(){
     '<div class="list">'+
       (session.state==='ready'?'<div class="item" data-act="switchLeague"><span>🏟️</span><div class="grow">Switch league<div class="muted small">'+esc(S?S.league.name:'')+'</div></div><span class="muted">›</span></div>':'')+
       '<div class="item" data-act="changePassword"><span>🔑</span><div class="grow">Change password</div><span class="muted">›</span></div>'+
+      (pushOK()?'<div class="item" data-act="enableNotif"><span>🔔</span><div class="grow">Notifications<div class="muted small">'+(notifStatus()==='granted'?'On for this phone':'Off · tap to turn on')+'</div></div><span class="muted">›</span></div>':'')+
       (canSelfUpdate()?'<div class="item" data-act="checkUpdate"><span>⬆️</span><div class="grow">Check for updates<div class="muted small">'+(updateInfo?'Version '+esc(updateInfo.versionName)+' is available':'Installed: '+esc(appVersion()))+'</div></div><span class="muted">›</span></div>':'')+
       (isSuper()?superItems():'')+
     '</div>'+securitySection()+
@@ -666,6 +684,280 @@ function fixtureView(f){
   });
 }
 
+/* ---------- league chat ---------- */
+var CHAT_SEEN_KEY='kickoff-chat-seen', NOTIF_PROMPT_KEY='kickoff-notif-prompt';
+var MONTHS=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+function chatText(v){ return typeof v==='string' ? v.replace(/\r\n?/g,'\n').replace(/[\u0000-\u0009\u000b-\u001f\u007f\u2028\u2029]/g,' ').replace(/\n{3,}/g,'\n\n').trim().slice(0,1000) : ''; }
+function cleanMsg(x){
+  if(!x || typeof x.id!=='string' || !/^[A-Za-z0-9]{1,40}$/.test(x.id) || typeof x.uid!=='string') return null;
+  var r=null;
+  if(x.type==='result' && x.result && typeof x.result==='object') r={fixtureId:cleanStr(x.result.fixtureId,40), homeGoals:cleanInt(x.result.homeGoals,0,99,0), awayGoals:cleanInt(x.result.awayGoals,0,99,0)};
+  return { id:x.id, uid:x.uid.slice(0,128), name:cleanStr(x.name,50)||'Member', text:chatText(x.text), type:r?'result':'text', result:r,
+    status:['none','pending','applied','dismissed'].indexOf(x.status)>=0?x.status:'none', deleted:x.deleted===true,
+    mentions:Array.isArray(x.mentions)?x.mentions.filter(function(u){ return typeof u==='string'; }).slice(0,20):[],
+    t:Number(x.t)||0, pending:!!x.pending };
+}
+function memberName(u){ var m=session.doc && session.doc.members && session.doc.members[u]; return m ? (cleanStr(m.displayName||m.username,50)) : ''; }
+function myChatName(){ var p=session.profile||{}; return cleanStr(p.displayName||p.username,50)||'Member'; }
+function findMsg(id){ for(var i=0;i<chatMsgs.length;i++) if(chatMsgs[i].id===id) return chatMsgs[i]; return null; }
+function chatSeenMap(){ try{ var o=JSON.parse(localStorage.getItem(CHAT_SEEN_KEY)||'{}'); return (o && typeof o==='object') ? o : {}; }catch(e){ return {}; } }
+function markChatSeen(){
+  if(!session.leagueId) return;
+  var last=0; chatMsgs.forEach(function(m){ if(!m.pending && m.t>last) last=m.t; });
+  var o=chatSeenMap(); if((o[session.leagueId]||0)>=last) return;
+  o[session.leagueId]=last;
+  var keys=Object.keys(o); if(keys.length>100) keys.sort(function(a,b){ return o[a]-o[b]; }).slice(0,keys.length-100).forEach(function(k){ delete o[k]; });
+  try{ localStorage.setItem(CHAT_SEEN_KEY, JSON.stringify(o)); }catch(e){}
+}
+function unreadCount(){
+  if(!session.leagueId || !session.user) return 0;
+  var seen=chatSeenMap()[session.leagueId]||0, me=session.user.uid;
+  return chatMsgs.filter(function(m){ return m.uid!==me && !m.deleted && m.t>seen; }).length;
+}
+function updateChatBadge(){
+  var b=$('#chatBadge'); if(!b) return;
+  var n = (view==='chat' && session.state==='ready') ? 0 : unreadCount();
+  b.textContent = n>99 ? '99+' : String(n); b.classList.toggle('hidden', !n);
+}
+function two(n){ return ('0'+n).slice(-2); }
+function chatTime(t){ var d=new Date(t); return two(d.getHours())+':'+two(d.getMinutes()); }
+function dayLabel(t){
+  var d=new Date(t), now=new Date(), y=new Date(now.getTime()-86400000);
+  if(d.toDateString()===now.toDateString()) return 'Today';
+  if(d.toDateString()===y.toDateString()) return 'Yesterday';
+  return d.getDate()+' '+MONTHS[d.getMonth()]+(d.getFullYear()!==now.getFullYear()?' '+d.getFullYear():'');
+}
+function resultLine(r){ var f=r && fixture(r.fixtureId); return f ? tname(f.homeId)+' '+r.homeGoals+'–'+r.awayGoals+' '+tname(f.awayId) : 'A match that was removed'; }
+function msgTextHTML(m){
+  var h=esc(m.text);
+  m.mentions.map(memberName).filter(Boolean).sort(function(a,b){ return b.length-a.length; }).forEach(function(n){
+    var tok=esc('@'+n); h=h.split(tok).join('\u0001'+tok+'\u0002');
+  });
+  return h.replace(/\u0001/g,'<b class="mention">').replace(/\u0002/g,'</b>');
+}
+function msgHTML(m, me){
+  var mine=m.uid===me, cls='msg'+(mine?' mine':'')+(!mine && m.mentions.indexOf(me)>=0 ? ' tagged' : '');
+  if(m.deleted) return '<div class="'+cls+'"><div class="bub gone">Message removed</div></div>';
+  var body;
+  if(m.type==='result'){
+    var st={pending:'Waiting for an admin to check', applied:'Added to the results ✓', dismissed:'Not applied'}[m.status]||'';
+    body='<div class="rep"><div class="small muted">⚽ Result report</div><b>'+esc(resultLine(m.result))+'</b>'+(m.text?'<div class="txt">'+msgTextHTML(m)+'</div>':'')+
+      '<div class="small st '+m.status+'">'+st+'</div>'+
+      (canEdit() && m.status==='pending' && !m.pending ? '<div class="btns"><button class="btn sm primary" data-act="applyReport" data-id="'+esc(m.id)+'">Apply</button><button class="btn sm ghost" data-act="dismissReport" data-id="'+esc(m.id)+'">Dismiss</button></div>' : '')+'</div>';
+  } else body='<div class="txt">'+msgTextHTML(m)+'</div>';
+  return '<div class="'+cls+'" data-act="msgMenu" data-id="'+esc(m.id)+'"><div class="bub">'+(mine?'':'<div class="who">'+esc(m.name)+'</div>')+body+
+    '<div class="meta">'+(m.pending?'Sending…':esc(chatTime(m.t)))+'</div></div></div>';
+}
+function chatListHTML(){
+  if(!chatMsgs.length) return emptyBox('💬','No messages yet. Say hello to your league!');
+  var me=session.user.uid, h='', last='';
+  chatMsgs.forEach(function(m){ var d=dayLabel(m.t); if(d!==last){ h+='<div class="daysep"><span>'+esc(d)+'</span></div>'; last=d; } h+=msgHTML(m,me); });
+  return h;
+}
+function chatTopHTML(){
+  var muted=!!(session.profile && session.profile.muted && session.profile.muted[session.leagueId]);
+  var n=session.doc && session.doc.members ? Object.keys(session.doc.members).length : 0;
+  return notifPromptHTML()+'<div class="row between chatbar"><span class="muted small">'+n+' member'+(n===1?'':'s')+' in this league</span>'+
+    (pushOK()?'<button class="chip" data-act="toggleMute">'+(muted?'🔕 Mentions only':'🔔 All messages')+'</button>':'')+'</div>';
+}
+function chatView(){
+  return '<div id="chatRoot" data-league="'+esc(session.leagueId)+'"><div id="chatTop">'+chatTopHTML()+'</div><div id="chatList" class="chatlist">'+chatListHTML()+'</div></div>'+
+    '<div class="composer"><button class="cbtn" data-act="reportResult" aria-label="Report a result">⚽</button><button class="cbtn" data-act="mentionPick" aria-label="Mention someone">@</button>'+
+    '<textarea id="chatText" class="in" rows="1" maxlength="1000" placeholder="Message" aria-label="Message"></textarea><button class="cbtn send" data-act="sendChat" aria-label="Send">➤</button></div>';
+};
+function nearBottom(){ return window.innerHeight+window.scrollY >= document.documentElement.scrollHeight-160; }
+function scrollChatBottom(){ window.scrollTo(0, document.documentElement.scrollHeight); }
+function autoGrow(ta){ ta.style.height='auto'; ta.style.height=Math.min(120, ta.scrollHeight+2)+'px'; }
+function mountChat(){
+  var ta=$('#chatText'); if(!ta) return;
+  ta.value=chatDraft; autoGrow(ta);
+  ta.oninput=function(e){
+    chatDraft=ta.value; autoGrow(ta);
+    if(e && e.data==='@'){ var pos=ta.selectionStart-1, before=ta.value.slice(0,pos); if(!before || /\s$/.test(before)) mentionPicker(pos); }
+  };
+  ta.onfocus=function(){ setTimeout(function(){ keyboardCheck(); scrollChatBottom(); },300); };
+  ta.onblur=function(){ setTimeout(keyboardCheck,200); };
+  document.querySelectorAll('.composer .cbtn').forEach(function(b){ b.addEventListener('mousedown',function(e){ e.preventDefault(); }); });
+  scrollChatBottom(); markChatSeen(); updateChatBadge();
+}
+// Hide the tab bar only while the on-screen keyboard is really open (the page gets much shorter).
+var fullHeight=window.innerHeight;
+function keyboardCheck(){
+  if(window.innerHeight>fullHeight) fullHeight=window.innerHeight;
+  var ta=$('#chatText'), open=!!ta && document.activeElement===ta && window.innerHeight < fullHeight*0.78;
+  document.body.classList.toggle('typing', open);
+}
+window.addEventListener('resize', keyboardCheck);
+window.addEventListener('orientationchange', function(){ fullHeight=0; setTimeout(keyboardCheck,400); });
+function refreshChat(){
+  var near=nearBottom() || chatScrollNext; chatScrollNext=false;
+  var top=$('#chatTop'); if(top) top.innerHTML=chatTopHTML();
+  var el=$('#chatList'); if(el) el.innerHTML=chatListHTML();
+  if(near) scrollChatBottom();
+  markChatSeen(); updateChatBadge();
+}
+function onChatUpdate(){
+  if(session.state==='ready' && view==='chat' && $('#chatRoot')) refreshChat(); else updateChatBadge();
+}
+function postMessage(m){
+  var lid=session.leagueId; m.uid=session.user.uid; m.name=myChatName(); chatScrollNext=true;
+  return Cloud.sendMessage(lid, m).then(function(id){
+    Cloud.api('chat.notify',{leagueId:lid, messageId:id}).catch(function(){});
+    return id;
+  }, function(e){ toast(e && e.code==='permission-denied' ? 'You can’t post in this league' : 'Message not sent. Check your connection.'); throw e; });
+}
+function sendChat(){
+  var ta=$('#chatText'); if(!ta) return;
+  var text=chatText(ta.value); if(!text) return;
+  var mentions=chatMentions.filter(function(u,i,a){ var n=memberName(u); return a.indexOf(u)===i && n && text.indexOf('@'+n)>=0; }).slice(0,20);
+  ta.value=''; chatDraft=''; chatMentions=[]; autoGrow(ta);
+  postMessage({type:'text', text:text, mentions:mentions, status:'none'}).catch(function(){});
+}
+function insertMention(u, atPos){
+  var ta=$('#chatText'), name=memberName(u); if(!ta || !name) return;
+  var v=ta.value, typed=(typeof atPos==='number' && v.charAt(atPos)==='@');
+  var pos=typed ? atPos : (ta.selectionStart!=null ? ta.selectionStart : v.length);
+  var before=v.slice(0,pos), after=v.slice(typed?pos+1:pos), ins='@'+name+' ';
+  if(before && !/\s$/.test(before)) ins=' '+ins;
+  ta.value=(before+ins+after).slice(0,1000); chatDraft=ta.value; chatMentions.push(u); autoGrow(ta);
+  ta.focus(); var c=Math.min(ta.value.length,(before+ins).length); try{ ta.setSelectionRange(c,c); }catch(e){}
+}
+function mentionPicker(atPos){
+  var me=session.user.uid, mem=(session.doc&&session.doc.members)||{};
+  var list=Object.keys(mem).filter(function(u){ return u!==me && memberName(u); }).map(function(u){ return {uid:u, name:memberName(u), user:cleanStr(mem[u].username,20)}; })
+    .sort(function(a,b){ return a.name.localeCompare(b.name); });
+  if(!list.length){ toast('No one else is in this league yet'); return; }
+  openSheet('<h3>Mention someone</h3><input class="in search" id="mpq" placeholder="Search names" autocomplete="off"><div class="list" id="mpl"></div>',function(el){
+    function draw(q){
+      q=String(q||'').toLowerCase().trim();
+      var rows=list.filter(function(x){ return !q || x.name.toLowerCase().indexOf(q)>=0 || x.user.indexOf(q)>=0; }).slice(0,60);
+      el.querySelector('#mpl').innerHTML = rows.length ? rows.map(function(x){ return '<div class="item" data-u="'+esc(x.uid)+'"><div class="avatar" style="background:#1e5a3c">'+esc(initials(x.name))+'</div><div class="grow">'+esc(x.name)+'<div class="muted small">@'+esc(x.user)+'</div></div></div>'; }).join('') : '<div class="muted small">No one matches.</div>';
+    }
+    draw('');
+    el.querySelector('#mpq').oninput=function(){ draw(this.value); };
+    el.querySelector('#mpl').onclick=function(e){ var it=e.target.closest('[data-u]'); if(!it) return; var u=it.dataset.u; closeSheet(); insertMention(u, atPos); };
+  });
+}
+function myTeamId(){ var m=session.doc && session.doc.members && session.doc.members[session.user.uid]; var p=m && m.playerId ? member(m.playerId) : null; return p ? p.teamId : null; }
+function reportResultSheet(){
+  var mine=myTeamId();
+  function isMine(f){ return mine && (f.homeId===mine || f.awayId===mine) ? 1 : 0; }
+  var list=S.fixtures.filter(function(f){ return !isPlayed(f) && f.status!=='postponed' && team(f.homeId) && team(f.awayId); })
+    .sort(function(a,b){ return isMine(b)-isMine(a) || sortFix(a,b); }).slice(0,80);
+  if(!list.length){ toast('No matches are waiting for a result'); return; }
+  var hg=0, ag=0;
+  openSheet('<h3>Report a result</h3><p class="muted small" style="margin-top:-8px">An admin checks it before it goes into the table.</p>'+
+    '<label class="f"><span>Match</span><select class="in" id="rrF">'+list.map(function(f){ return '<option value="'+esc(f.id)+'">'+esc(tname(f.homeId)+' v '+tname(f.awayId)+' · '+fmtDate(f.date))+'</option>'; }).join('')+'</select></label>'+
+    '<div class="scoreedit"><div class="side"><div class="nm" id="rrH"></div><div class="stepper"><button data-s="h-">−</button><b id="rrHG">0</b><button data-s="h+">+</button></div></div>'+
+    '<div class="side"><div class="nm" id="rrA"></div><div class="stepper"><button data-s="a-">−</button><b id="rrAG">0</b><button data-s="a+">+</button></div></div></div>'+
+    '<label class="f"><span>Note (optional)</span><input class="in" id="rrN" maxlength="200" placeholder="e.g. who scored"></label>'+
+    '<div class="btns"><button class="btn primary grow" id="rrSend">Send to admins</button><button class="btn grow" id="rrNo">Cancel</button></div>',function(el){
+    function names(){ var f=fixture(el.querySelector('#rrF').value); el.querySelector('#rrH').textContent=f?tname(f.homeId):''; el.querySelector('#rrA').textContent=f?tname(f.awayId):''; }
+    names(); el.querySelector('#rrF').onchange=names;
+    el.querySelectorAll('[data-s]').forEach(function(b){ b.onclick=function(){
+      var s=b.dataset.s; if(s==='h+') hg=Math.min(99,hg+1); if(s==='h-') hg=Math.max(0,hg-1); if(s==='a+') ag=Math.min(99,ag+1); if(s==='a-') ag=Math.max(0,ag-1);
+      el.querySelector('#rrHG').textContent=hg; el.querySelector('#rrAG').textContent=ag; }; });
+    el.querySelector('#rrNo').onclick=closeSheet;
+    el.querySelector('#rrSend').onclick=function(){
+      var f=fixture(el.querySelector('#rrF').value); if(!f) return;
+      closeSheet();
+      postMessage({type:'result', text:chatText(el.querySelector('#rrN').value).slice(0,200), mentions:[], status:'pending', result:{fixtureId:f.id, homeGoals:hg, awayGoals:ag}})
+        .then(function(){ toast('Sent. An admin will check it.'); }, function(){});
+    };
+  });
+}
+function applyReport(id){
+  if(!needEdit()) return;
+  var m=findMsg(id); if(!m || m.type!=='result' || m.status!=='pending' || m.deleted) return;
+  var f=fixture(m.result.fixtureId); if(!f){ toast('That match no longer exists'); return; }
+  var line=resultLine(m.result), had=isPlayed(f) ? f.homeGoals+'–'+f.awayGoals : null, lid=session.leagueId;
+  confirmSheet('Apply this result?', esc(line)+'<br>Reported by '+esc(m.name)+'.'+(had?'<br>This replaces the current score '+esc(had)+'.':''), 'Apply', function(){
+    var cur=fixture(m.result.fixtureId); if(!cur || session.leagueId!==lid) return;
+    cur.homeGoals=m.result.homeGoals; cur.awayGoals=m.result.awayGoals; cur.status='played'; if(!cur.goals) cur.goals={};
+    save();
+    Cloud.updateMessage(lid, id, {status:'applied', handledBy:session.user.uid}).catch(saveFailed);
+    toast('Result saved: '+line);
+  });
+}
+function dismissReport(id){
+  if(!needEdit()) return; var m=findMsg(id); if(!m || m.status!=='pending') return;
+  Cloud.updateMessage(session.leagueId, id, {status:'dismissed', handledBy:session.user.uid}).catch(saveFailed);
+}
+function msgMenu(id){
+  var m=findMsg(id); if(!m || m.deleted || m.pending) return;
+  var mine=m.uid===session.user.uid, lid=session.leagueId;
+  var h=(m.text?'<div class="item" id="mmCopy"><span>📋</span><div class="grow">Copy text</div></div>':'')+
+    (!mine && memberName(m.uid)?'<div class="item" id="mmAt"><span>↩️</span><div class="grow">Reply to '+esc(m.name)+'</div></div>':'')+
+    ((mine||canEdit())?'<div class="item" id="mmDel"><span>🗑️</span><div class="grow">Delete message</div></div>':'');
+  if(!h) return;
+  openSheet('<h3>'+esc(mine?'Your message':m.name)+'</h3><div class="list">'+h+'</div>',function(el){
+    var c=el.querySelector('#mmCopy'); if(c) c.onclick=function(){ closeSheet(); copyText(m.text); };
+    var a=el.querySelector('#mmAt'); if(a) a.onclick=function(){ closeSheet(); insertMention(m.uid); };
+    var d=el.querySelector('#mmDel'); if(d) d.onclick=function(){ closeSheet();
+      confirmSheet('Delete this message?','Everyone in the league will see “Message removed”.','Delete',function(){
+        Cloud.updateMessage(lid, id, {deleted:true, text:''}).catch(saveFailed);
+      }, true); };
+  });
+}
+function toggleMute(){
+  if(!session.profile) return;
+  var lid=session.leagueId, on=!(session.profile.muted && session.profile.muted[lid]);
+  Cloud.setMuted(session.user.uid, lid, on).then(function(){ toast(on ? 'You’ll only be notified when someone @mentions you' : 'You’ll be notified about every message'); }, function(){ toast('Could not change this. Check your connection.'); });
+}
+
+/* ---------- notifications on this phone ---------- */
+var pushSent='', openChatFor=null;
+function pushOK(){ try{ return NATIVE && typeof AndroidBridge.pushAvailable==='function' && !!AndroidBridge.pushAvailable(); }catch(e){ return false; } }
+function notifStatus(){ try{ return pushOK() ? String(AndroidBridge.notificationStatus()) : 'unavailable'; }catch(e){ return 'unavailable'; } }
+function notifPromptHTML(){
+  if(notifStatus()!=='off') return '';
+  var d=0; try{ d=Number(localStorage.getItem(NOTIF_PROMPT_KEY))||0; }catch(e){}
+  if(d && Date.now()-d < 14*86400000) return '';
+  return '<div class="card notif"><b>🔔 Turn on notifications</b><div class="muted small">Find out when someone @mentions you'+(canEdit()?' or reports a result':'')+', even when the app is closed.</div>'+
+    '<div class="btns"><button class="btn sm primary" data-act="enableNotif">Turn on</button><button class="btn sm ghost" data-act="laterNotif">Not now</button></div></div>';
+}
+function devTime(d){ var u=d && d.updatedAt; return u && u.toMillis ? u.toMillis() : (Number(u)||0); }
+function registerDevice(token){
+  if(!pushOK() || !session.user || !session.profile || session.profile.disabled) return;
+  token=String(token||'');
+  if(token.length<20 || token.length>4096 || !/^[A-Za-z0-9:_-]+$/.test(token)) return;
+  var id=''; try{ id=String(AndroidBridge.getDeviceId()||''); }catch(e){}
+  if(!/^[a-z0-9]{20}$/.test(id)) return;
+  var devs=session.profile.devices||{};
+  if((devs[id] && devs[id].token===token) || pushSent===id+':'+token) return;
+  pushSent=id+':'+token;
+  var others=Object.keys(devs).filter(function(k){ return k!==id && /^[A-Za-z0-9_-]{1,64}$/.test(k); }), drop=null;
+  if(!devs[id] && Object.keys(devs).length>=5) drop=others.sort(function(a,b){ return devTime(devs[a])-devTime(devs[b]); })[0]||null;
+  Cloud.setDevice(session.user.uid, id, token, drop).catch(function(){ pushSent=''; });
+}
+function syncPush(){
+  if(!pushOK() || !session.user || !session.profile || notifStatus()!=='granted') return;
+  var t=''; try{ t=String(AndroidBridge.getPushToken()||''); }catch(e){}
+  if(t) registerDevice(t);   // a fresh token also arrives through window.onPushToken
+}
+function forgetThisPhone(){
+  if(!pushOK() || !session.user) return Promise.resolve();
+  var id=''; try{ id=String(AndroidBridge.getDeviceId()||''); }catch(e){}
+  try{ AndroidBridge.deletePushToken(); }catch(e){}
+  pushSent='';
+  if(!id || !(session.profile && session.profile.devices && session.profile.devices[id])) return Promise.resolve();
+  return Promise.race([Cloud.removeDevice(session.user.uid, id).catch(function(){}), new Promise(function(r){ setTimeout(r,3000); })]);
+}
+function tellActiveChat(){ try{ if(NATIVE && AndroidBridge.setActiveChat) AndroidBridge.setActiveChat(session.state==='ready' && view==='chat' && session.leagueId ? session.leagueId : ''); }catch(e){} }
+function takeOpenLeague(){ try{ var v=(NATIVE && AndroidBridge.consumeOpenLeague) ? String(AndroidBridge.consumeOpenLeague()||'') : ''; return /^[A-Za-z0-9]{1,40}$/.test(v) ? v : ''; }catch(e){ return ''; } }
+function routeToChat(id){
+  if(!session.profile || session.profile.mustChangePassword) { openChatFor=id; return; }
+  if(session.leagueId===id && session.state==='ready'){ closeAllSheets(); go('chat'); return; }
+  if((session.profile.leagues||[]).indexOf(id)>=0 || isSuper()){ closeAllSheets(); openChatFor=id; openLeague(id); }
+}
+window.onPushToken=function(t){ registerDevice(t); };
+window.onOpenLeagueChat=function(){ var id=takeOpenLeague(); if(id) routeToChat(id); };
+window.onNotificationPermission=function(granted){
+  if(granted){ syncPush(); toast('Notifications are on'); }
+  else toast('Notifications are off. You can turn them on in Android settings.');
+  if(session.state==='ready' && view==='chat' && $('#chatRoot')) refreshChat();
+};
+
 /* ---------- Firebase adapter ---------- */
 function firebaseCloud(cfg){
   var F=window.FirebaseSDK;
@@ -700,6 +992,25 @@ function firebaseCloud(cfg){
     watchContacts:function(id,cb,err){ return F.onSnapshot(F.doc(db,'leagues',id,'private','contacts'),function(s){ cb(s.exists()?s.data():{}); },err); },
     updateLeague:function(id,up){ var u=conv(up); u.updatedAt=F.serverTimestamp(); return F.updateDoc(F.doc(db,'leagues',id),u); },
     updateContacts:function(id,up){ return F.setDoc(F.doc(db,'leagues',id,'private','contacts'), conv(up), {merge:true}); },
+    watchMessages:function(lid,cb,err){
+      var q=F.query(F.collection(db,'leagues',lid,'messages'), F.orderBy('createdAt','desc'), F.limit(60));
+      return F.onSnapshot(q,{includeMetadataChanges:true},function(s){
+        cb(s.docs.map(function(d){ var x=d.data({serverTimestamps:'estimate'})||{}, c=x.createdAt;
+          x.t=(c && c.toMillis) ? c.toMillis() : Date.now(); x.id=d.id; x.pending=d.metadata.hasPendingWrites; return x; }));
+      },err);
+    },
+    sendMessage:function(lid,m){
+      var ref=F.doc(F.collection(db,'leagues',lid,'messages'));
+      return F.setDoc(ref, Object.assign({}, m, {createdAt:F.serverTimestamp(), deleted:false})).then(function(){ return ref.id; });
+    },
+    updateMessage:function(lid,mid,up){ return F.updateDoc(F.doc(db,'leagues',lid,'messages',mid), up); },
+    setMuted:function(uid,lid,on){ var u={}; u['muted.'+lid]=on?true:F.deleteField(); return F.updateDoc(F.doc(db,'users',uid),u); },
+    setDevice:function(uid,devId,token,drop){
+      var u={}; u['devices.'+devId]={token:token, platform:'android', updatedAt:F.serverTimestamp()};
+      if(drop) u['devices.'+drop]=F.deleteField();
+      return F.updateDoc(F.doc(db,'users',uid),u);
+    },
+    removeDevice:function(uid,devId){ var u={}; u['devices.'+devId]=F.deleteField(); return F.updateDoc(F.doc(db,'users',uid),u); },
     idToken:function(){ var u=auth.currentUser; return u ? u.getIdToken() : Promise.reject(new Error('signed out')); },
     setupStatus:function(){
       return fetch(apiBase+'/v1/setup-status',{credentials:'omit', cache:'no-store'})
@@ -836,6 +1147,7 @@ function emptyBox(icon,text,btn){ return '<div class="empty"><div class="big">'+
 
 /* ---------- views ---------- */
 var views = {};
+views.chat = chatView;
 views.home = function(){
   var L=S.league, total=S.fixtures.length, played=S.fixtures.filter(isPlayed).length;
   var h=updateBanner()+'<div class="card hero"><div class="row between"><div class="grow"><div class="name">'+esc(L.name)+'</div><div class="muted small">Season '+esc(L.season)+' · '+(L.format==='double'?'Home & away':'Single round-robin')+' · '+esc(roleLabel())+'</div></div>'+
@@ -994,13 +1306,19 @@ function memberListHTML(){
   var ms=S.members.filter(function(m){ return !q || m.name.toLowerCase().indexOf(q)>=0 || tname(m.teamId).toLowerCase().indexOf(q)>=0; }).sort(function(a,b){return a.name.localeCompare(b.name);});
   return ms.length ? ms.slice(0,80).map(memberRow).join('') + (ms.length>80?'<div class="muted small">Showing 80 of '+ms.length+'. Refine the search.</div>':'') : '<div class="card muted small">No members found.</div>';
 }
-var TITLES={home:'KickOff Manager',teams:'Teams',fixtures:'Schedule',table:'League table',more:'Stats & access',team:'Team',member:'Player'};
+var TITLES={chat:'League chat',home:'KickOff Manager',teams:'Teams',fixtures:'Schedule',table:'League table',more:'Stats & access',team:'Team',member:'Player'};
 function render(){
   var inApp = session.state==='ready' && !!S;
   document.body.classList.toggle('auth', !inApp);
   renderTopActions();
+  document.body.classList.toggle('inchat', inApp && view==='chat');
+  if(!(inApp && view==='chat')) document.body.classList.remove('typing');
+  tellActiveChat();
   if(!inApp){ renderScreen(); return; }
-  $('#main').innerHTML = views[view]();
+  var cr=$('#chatRoot');
+  if(view==='chat' && cr && cr.dataset.league===session.leagueId) refreshChat();
+  else { $('#main').innerHTML = views[view](); if(view==='chat') mountChat(); }
+  updateChatBadge();
   var tabView = {team:'teams',member:navStack.length?navStack[navStack.length-1].v:'more'}[view] || view;
   if(tabView==='team') tabView='teams';
   document.querySelectorAll('nav.tabs button').forEach(function(b){ b.classList.toggle('on', b.dataset.tab===tabView); });
@@ -1451,6 +1769,15 @@ var actions={
   setupSuper:function(){ setupSheet(); },
   checkUpdate:function(){ closeAllSheets(); checkForUpdate(true).then(function(u){ if(u) installUpdateSheet(); }); },
   installUpdate:function(){ installUpdateSheet(); },
+  sendChat:function(){ sendChat(); },
+  mentionPick:function(){ var ta=$('#chatText'); if(ta) ta.blur(); mentionPicker(); },
+  reportResult:function(){ var ta=$('#chatText'); if(ta) ta.blur(); reportResultSheet(); },
+  msgMenu:function(d){ msgMenu(d.id); },
+  applyReport:function(d){ applyReport(d.id); },
+  dismissReport:function(d){ dismissReport(d.id); },
+  toggleMute:function(){ toggleMute(); },
+  enableNotif:function(){ closeAllSheets(); if(notifStatus()==='granted'){ syncPush(); toast('Notifications are already on for this phone'); return; } try{ AndroidBridge.requestNotifications(); }catch(e){} },
+  laterNotif:function(){ try{ localStorage.setItem(NOTIF_PROMPT_KEY, String(Date.now())); }catch(e){} if($('#chatTop')) $('#chatTop').innerHTML=chatTopHTML(); },
   retry:function(){ location.reload(); }
 };
 document.addEventListener('click',function(e){

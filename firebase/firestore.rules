@@ -20,6 +20,22 @@ service cloud.firestore {
     function memberOf(lg) { return active() && lg.members is map && (request.auth.uid in lg.members); }
     function adminOf(lg) { return memberOf(lg) && lg.members[request.auth.uid].role == 'admin'; }
 
+    // A new chat message: posted by the signed-in person, server time, limited size, known shape.
+    function validMessage(m) {
+      return m.keys().hasOnly(['uid', 'name', 'text', 'mentions', 'type', 'result', 'status', 'createdAt', 'deleted'])
+        && m.uid == request.auth.uid && m.createdAt == request.time && m.deleted == false
+        && m.name is string && m.name.size() > 0 && m.name.size() <= 50
+        && m.text is string && m.text.size() <= 1000
+        && m.mentions is list && m.mentions.size() <= 20
+        && (m.type == 'text'
+              ? (m.text.size() > 0 && !('result' in m) && m.status == 'none')
+              : (m.type == 'result' && m.status == 'pending' && m.result is map
+                 && m.result.keys().hasOnly(['fixtureId', 'homeGoals', 'awayGoals'])
+                 && m.result.fixtureId is string && m.result.fixtureId.size() <= 40
+                 && m.result.homeGoals is int && m.result.homeGoals >= 0 && m.result.homeGoals <= 99
+                 && m.result.awayGoals is int && m.result.awayGoals >= 0 && m.result.awayGoals <= 99));
+    }
+
     // League documents must keep their shape; sizes keep a single league under Firestore's 1 MiB limit.
     function validLeague(d) {
       return d.name is string && d.name.size() > 0 && d.name.size() <= 50
@@ -31,10 +47,14 @@ service cloud.firestore {
     match /users/{uid} {
       allow get: if signedIn() && (request.auth.uid == uid || isSuper());
       allow list: if isSuper();
-      // The only thing people may change themselves: "I have replaced my temporary password".
+      // What people may change themselves:
+      //  - "I have replaced my temporary password" (mustChangePassword true -> false only)
+      //  - their phones for chat notifications (devices, max 5) and muted leagues (muted)
       allow update: if signedIn() && request.auth.uid == uid
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['mustChangePassword', 'passwordChangedAt'])
-        && request.resource.data.mustChangePassword == false;
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['mustChangePassword', 'passwordChangedAt', 'devices', 'muted'])
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['mustChangePassword']) || request.resource.data.mustChangePassword == false)
+        && (!('devices' in request.resource.data) || (request.resource.data.devices is map && request.resource.data.devices.size() <= 5))
+        && (!('muted' in request.resource.data) || (request.resource.data.muted is map && request.resource.data.muted.size() <= 200));
       allow create, delete: if false;
     }
 
@@ -52,6 +72,26 @@ service cloud.firestore {
       allow update: if (isSuper() || adminOf(resource.data))
         && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['members', 'createdBy', 'createdAt'])
         && validLeague(request.resource.data);
+
+      // League chat: members read and post; admins (and the super admin) moderate and handle result reports.
+      match /messages/{messageId} {
+        function lg() { return get(/databases/$(database)/documents/leagues/$(leagueId)).data; }
+        allow read: if isSuper() || memberOf(lg());
+        allow create: if (isSuper() || memberOf(lg())) && validMessage(request.resource.data);
+        allow update: if (
+            // admins: mark a result report applied / dismissed, or remove a message
+            (isSuper() || adminOf(lg()))
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'handledBy', 'deleted', 'text'])
+              && (request.resource.data.text == resource.data.text || (request.resource.data.deleted == true && request.resource.data.text == ''))
+              && request.resource.data.status in ['none', 'pending', 'applied', 'dismissed']
+          ) || (
+            // authors: remove their own message
+            request.auth.uid == resource.data.uid && memberOf(lg())
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['deleted', 'text'])
+              && request.resource.data.deleted == true && request.resource.data.text == ''
+          );
+        allow delete: if false;
+      }
 
       // Phone numbers: league admins and the super admin only.
       match /private/{docId} {

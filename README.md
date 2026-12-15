@@ -15,11 +15,12 @@ A football league app for organisers, admins and players. League data lives in t
 - **Automatic schedule:** a round-robin draw (once or home and away), balanced home and away games, rest rounds for odd team counts, spread across your kick-off times and grounds.
 - **Results:** scores, goal scorers, postponements and rescheduling. Changes appear on everyone's phone instantly.
 - **League table, form and top scorers,** updated automatically.
+- **League chat:** a chat for each league with @mentions, result reports that admins apply with one tap, and notifications. See [CHAT.md](CHAT.md).
 - **Sharing:** send schedules, results and the table to WhatsApp or SMS.
 - **Backups:** password-encrypted league backups. Older offline backups can be imported as a new league.
 - **Privacy and security:** server-side permission rules, admin actions checked by your own Worker, screenshot blocking, a private keyboard and no trackers. See [SECURITY.md](SECURITY.md).
 
-**Coming next:** league group chat with @mentions and notifications (Phase 2), then a news and updates page with images (Phase 3).
+**Coming next:** a news and updates page with images (Phase 3).
 
 ## Build the APK
 1. Fill in `app/src/main/assets/config.json` first (see [SETUP.md](SETUP.md), step 4).

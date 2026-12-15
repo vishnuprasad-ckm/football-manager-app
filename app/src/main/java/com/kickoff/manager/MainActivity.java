@@ -9,12 +9,14 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.net.http.SslError;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.PersistableBundle;
 import android.os.SystemClock;
+import android.provider.Settings;
 import android.view.View;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
@@ -33,6 +35,8 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Toast;
 
+import com.google.firebase.messaging.FirebaseMessaging;
+
 import org.json.JSONObject;
 
 import java.io.ByteArrayInputStream;
@@ -42,6 +46,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -83,6 +88,9 @@ public class MainActivity extends Activity {
     private static final int REQ_SAVE_FILE = 1002;
     private static final int REQ_OPEN_FILE = 1003;
     private static final int REQ_UNLOCK = 1004;
+    private static final int REQ_NOTIFICATIONS = 1005;
+    static final String EXTRA_OPEN_LEAGUE = "openLeague";
+    private static final Pattern LEAGUE_ID = Pattern.compile("^[A-Za-z0-9]{1,40}$");
 
     private static final int MAX_FILE_BYTES = 10 * 1024 * 1024; // backup files read / written
     private static final int MAX_SHARE_CHARS = 100_000;
@@ -93,6 +101,7 @@ public class MainActivity extends Activity {
     private String pendingSaveText;
     private String apiHost;      // host of the account Worker from config.json (may be null)
     private String csp;
+    private volatile String pendingOpenLeague;   // league chat to open (from a tapped notification)
 
     private boolean unlocked = false;
     private boolean authInProgress = false;
@@ -183,6 +192,44 @@ public class MainActivity extends Activity {
 
         if (savedInstanceState != null) web.restoreState(savedInstanceState);
         else web.loadUrl(START_URL);
+        rememberOpenLeague(getIntent());
+        PushService.listener = this;
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (rememberOpenLeague(intent) && web != null) {
+            web.evaluateJavascript("window.onOpenLeagueChat && window.onOpenLeagueChat()", null);
+        }
+    }
+
+    private boolean rememberOpenLeague(Intent intent) {
+        String id = intent == null ? null : intent.getStringExtra(EXTRA_OPEN_LEAGUE);
+        if (id == null || !LEAGUE_ID.matcher(id).matches()) return false;
+        pendingOpenLeague = id;
+        return true;
+    }
+
+    /** Called by PushService when Firebase issues a new notification token. */
+    void pushTokenChanged(String token) {
+        final String js = "window.onPushToken && window.onPushToken(" + JSONObject.quote(token) + ")";
+        runOnUiThread(() -> { if (web != null) web.evaluateJavascript(js, null); });
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(requestCode, permissions, results);
+        if (requestCode != REQ_NOTIFICATIONS) return;
+        boolean granted = results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED;
+        if (web != null) web.evaluateJavascript("window.onNotificationPermission && window.onNotificationPermission(" + granted + ")", null);
+    }
+
+    private boolean notificationsAllowed() {
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) return false;
+        android.app.NotificationManager nm = (android.app.NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        return nm == null || nm.areNotificationsEnabled();
     }
 
     /* ------------------------------------------------------------------ configuration */
@@ -234,12 +281,14 @@ public class MainActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
+        PushService.appVisible = true;
         maybeRequireUnlock();
     }
 
     @Override
     protected void onStop() {
         super.onStop();
+        PushService.appVisible = false;
         if (!authInProgress) backgroundAt = SystemClock.elapsedRealtime();
     }
 
@@ -381,6 +430,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (PushService.listener == this) PushService.listener = null;
         if (web != null) {
             web.removeJavascriptInterface("AndroidBridge");
             web.destroy();
@@ -492,6 +542,98 @@ public class MainActivity extends Activity {
                 }
             });
             return true;
+        }
+
+        /* ---------- chat notifications ---------- */
+
+        @JavascriptInterface
+        public boolean pushAvailable() {
+            return KickOffApp.pushReady;
+        }
+
+        /** Stable random id for this installation (identifies this phone in your account's device list). */
+        @JavascriptInterface
+        public String getDeviceId() {
+            SharedPreferences p = getSharedPreferences("push", MODE_PRIVATE);
+            String id = p.getString("deviceId", null);
+            if (id == null) {
+                String abc = "abcdefghijklmnopqrstuvwxyz0123456789";
+                SecureRandom r = new SecureRandom();
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < 20; i++) sb.append(abc.charAt(r.nextInt(abc.length())));
+                id = sb.toString();
+                p.edit().putString("deviceId", id).apply();
+            }
+            return id;
+        }
+
+        /** Returns the last known token now, and also asks Firebase for the current one (sent to window.onPushToken). */
+        @JavascriptInterface
+        public String getPushToken() {
+            if (!KickOffApp.pushReady) return "";
+            try {
+                FirebaseMessaging.getInstance().getToken().addOnCompleteListener(task -> {
+                    if (task.isSuccessful() && task.getResult() != null) {
+                        String t = task.getResult();
+                        getSharedPreferences("push", MODE_PRIVATE).edit().putString("token", t).apply();
+                        pushTokenChanged(t);
+                    }
+                });
+            } catch (Exception ignored) {
+                // Firebase not available on this phone
+            }
+            String t = getSharedPreferences("push", MODE_PRIVATE).getString("token", "");
+            return t == null ? "" : t;
+        }
+
+        /** On sign-out: this phone stops receiving notifications for the old account. */
+        @JavascriptInterface
+        public void deletePushToken() {
+            getSharedPreferences("push", MODE_PRIVATE).edit().remove("token").apply();
+            if (!KickOffApp.pushReady) return;
+            try { FirebaseMessaging.getInstance().deleteToken(); } catch (Exception ignored) { }
+        }
+
+        @JavascriptInterface
+        public String notificationStatus() {
+            if (!KickOffApp.pushReady) return "unavailable";
+            return notificationsAllowed() ? "granted" : "off";
+        }
+
+        /** Asks for permission (Android 13+), or opens the app's notification settings if it was refused before. */
+        @JavascriptInterface
+        public void requestNotifications() {
+            runOnUiThread(() -> {
+                if (notificationsAllowed()) {
+                    if (web != null) web.evaluateJavascript("window.onNotificationPermission && window.onNotificationPermission(true)", null);
+                    return;
+                }
+                boolean asked = prefs.getBoolean("notifAsked", false);
+                if (Build.VERSION.SDK_INT >= 33 && (!asked || shouldShowRequestPermissionRationale("android.permission.POST_NOTIFICATIONS"))) {
+                    prefs.edit().putBoolean("notifAsked", true).apply();
+                    requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, REQ_NOTIFICATIONS);
+                } else {
+                    try {
+                        startActivity(new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName()));
+                    } catch (ActivityNotFoundException e) {
+                        toast("Turn on notifications in Settings › Apps › KickOff Manager");
+                    }
+                }
+            });
+        }
+
+        /** Which league chat is on screen ("" for none): no notifications are shown for it meanwhile. */
+        @JavascriptInterface
+        public void setActiveChat(String leagueId) {
+            PushService.activeChatLeague = (leagueId != null && LEAGUE_ID.matcher(leagueId).matches()) ? leagueId : null;
+        }
+
+        /** League whose chat should open because a notification was tapped ("" if none). */
+        @JavascriptInterface
+        public String consumeOpenLeague() {
+            String id = pendingOpenLeague;
+            pendingOpenLeague = null;
+            return id == null ? "" : id;
         }
 
         @JavascriptInterface

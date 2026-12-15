@@ -8,3 +8,7 @@ local.properties
 *.jks
 *.keystore
 key.txt
+
+# Firebase SDK build tool downloads
+tools/node_modules/
+tools/package-lock.json
