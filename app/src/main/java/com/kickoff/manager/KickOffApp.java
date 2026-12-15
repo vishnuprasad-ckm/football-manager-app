@@ -78,8 +78,8 @@ public class KickOffApp extends Application {
         if (nm == null) return;
         NotificationChannel mentions = new NotificationChannel("mentions", "Mentions", NotificationManager.IMPORTANCE_HIGH);
         mentions.setDescription("When someone @mentions you in a league chat");
-        NotificationChannel results = new NotificationChannel("results", "Result reports", NotificationManager.IMPORTANCE_HIGH);
-        results.setDescription("When a member reports a match result (admins)");
+        NotificationChannel results = new NotificationChannel("results", "Match results", NotificationManager.IMPORTANCE_HIGH);
+        results.setDescription("Match results reported for your team, and disputed results");
         NotificationChannel messages = new NotificationChannel("messages", "League chat", NotificationManager.IMPORTANCE_DEFAULT);
         messages.setDescription("New messages in your league chats");
         nm.createNotificationChannel(mentions);

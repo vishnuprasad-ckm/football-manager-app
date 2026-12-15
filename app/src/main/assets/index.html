@@ -106,6 +106,11 @@ nav.tabs button{position:relative}
 .rep b{display:block;font-size:16px;margin:2px 0}
 .rep .st{margin-top:4px;color:var(--muted)} .rep .st.applied{color:var(--win)} .rep .st.pending{color:var(--draw)}
 .rep .btns{margin-top:8px}
+.rep .btns{flex-wrap:wrap}
+.rep .disp{color:var(--draw);margin-top:3px}
+.rep.disp>div:first-child{color:var(--draw)}
+.warnbtn{color:var(--draw)}
+.yours{color:var(--accent);font-weight:700}
 .composer{position:fixed;left:0;right:0;bottom:calc(60px + env(safe-area-inset-bottom));z-index:28;display:flex;align-items:flex-end;gap:6px;padding:8px max(10px,calc(50vw - 310px));background:var(--bg);border-top:1px solid var(--line)}
 .composer textarea{flex:1;resize:none;min-height:42px;max-height:120px;padding:10px 12px;border-radius:20px;line-height:1.3}
 .cbtn{flex:none;width:42px;height:42px;border-radius:50%;border:0;background:var(--card2);color:var(--text);font-size:18px;font-weight:700;cursor:pointer}

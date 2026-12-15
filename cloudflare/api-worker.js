@@ -548,15 +548,28 @@ const ACTIONS = {
 
     const members = Object.keys(lg.members).filter(u => UID_RE.test(u) && u !== caller.uid);
     const mentions = new Set(Array.isArray(m.mentions) ? m.mentions.filter(u => typeof u === 'string') : []);
-    const isResult = m.type === 'result' && m.result && typeof m.result === 'object';
     const leagueName = cleanText(lg.name, 50) || 'League';
     const author = cleanText(m.name, 50) || 'Someone';
-    let resultLine = '';
+    const tn = id => cleanText(((lg.teams || {})[id] || {}).name, 40) || 'Team';
+    const teamOf = uid => { const pid = lg.members[uid] && lg.members[uid].playerId; const p = pid && (lg.players || {})[pid]; return p ? p.teamId : null; };
+    const line = r => { const f = (lg.fixtures || {})[r && r.fixtureId] || {}; return tn(f.homeId) + ' ' + Number(r.homeGoals) + '–' + Number(r.awayGoals) + ' ' + tn(f.awayId); };
+    const isResult = m.type === 'result' && m.result && typeof m.result === 'object';
+    const isDispute = m.type === 'dispute' && typeof m.replyTo === 'string' && /^[A-Za-z0-9]{1,40}$/.test(m.replyTo);
+    let resultLine = '', reporterTeam = null, opponents = new Set(), report = null;
     if (isResult) {
+      resultLine = line(m.result);
+      // the other side of the match hears about it straight away, so a wrong score is caught early
       const f = (lg.fixtures || {})[m.result.fixtureId] || {};
-      const tn = id => cleanText(((lg.teams || {})[id] || {}).name, 40) || 'Team';
-      resultLine = tn(f.homeId) + ' ' + Number(m.result.homeGoals) + '–' + Number(m.result.awayGoals) + ' ' + tn(f.awayId);
+      reporterTeam = teamOf(caller.uid);
+      const sides = [f.homeId, f.awayId].filter(Boolean);
+      const notify = sides.includes(reporterTeam) ? sides.filter(t => t !== reporterTeam) : sides;
+      for (const uid of members) if (notify.includes(teamOf(uid))) opponents.add(uid);
     }
+    if (isDispute) {
+      const r = await getDocMeta(env, 'leagues/' + leagueId + '/messages/' + m.replyTo);
+      report = r && r.data && r.data.type === 'result' && r.data.result ? r.data : null;
+    }
+    const byTeam = reporterTeam ? tn(reporterTeam) : author;
     const text = cleanText(m.text, 1000);
     const preview = text.length > 140 ? text.slice(0, 137) + '…' : text;
     const users = await batchGet(env, members.map(u => 'users/' + u));
@@ -566,23 +579,33 @@ const ACTIONS = {
       if (!u || u.disabled) continue;
       let kind = null;
       if (mentions.has(uid)) kind = 'mention';
+      else if (isDispute && report && (lg.members[uid].role === 'admin' || uid === report.uid)) kind = 'dispute';
       else if (isResult && lg.members[uid].role === 'admin') kind = 'result';
+      else if (isResult && opponents.has(uid)) kind = 'opponent';
       else if (!(u.muted && u.muted[leagueId])) kind = 'message';
       if (!kind) continue;
       for (const [devId, d] of Object.entries(u.devices || {})) {
         if (d && typeof d.token === 'string' && d.token.length > 20 && d.token.length < 4096 && /^[A-Za-z0-9_-]{1,64}$/.test(devId)) jobs.push({ uid, devId, token: d.token, kind });
       }
     }
-    const rank = { mention: 0, result: 1, message: 2 };
+    const rank = { mention: 0, dispute: 1, result: 1, opponent: 1, message: 2 };
     jobs.sort((a, b) => rank[a.kind] - rank[b.kind]);
     const MAX_PUSH = 40;   // keeps one request inside the free plan's subrequest limit
     const send = jobs.slice(0, MAX_PUSH);
+    const disputeLine = report ? line(report.result) : 'a reported result';
     const titles = {
       mention: author + ' mentioned you · ' + leagueName,
       result: 'Result reported · ' + leagueName,
+      opponent: byTeam + ' reported your match · ' + leagueName,
+      dispute: 'Result disputed · ' + leagueName,
       message: author + ' · ' + leagueName,
     };
-    const bodyFor = kind => kind === 'result' ? resultLine + ' (reported by ' + author + ')' : (isResult ? 'Reported ' + resultLine : preview);
+    const bodyFor = kind => {
+      if (kind === 'result') return resultLine + ' (reported by ' + author + (reporterTeam ? ', ' + tn(reporterTeam) : '') + ')';
+      if (kind === 'opponent') return resultLine + '. Wrong score? Open the chat and tap "Wrong score?".';
+      if (isDispute) return author + ' says ' + disputeLine + ' is wrong' + (m.result && typeof m.result === 'object' ? ': ' + Number(m.result.homeGoals) + '–' + Number(m.result.awayGoals) : '') + (preview ? ' (' + preview + ')' : '');
+      return isResult ? 'Reported ' + resultLine : preview;
+    };
     const stale = [];
     let sent = 0;
     await Promise.all(send.map(async j => {

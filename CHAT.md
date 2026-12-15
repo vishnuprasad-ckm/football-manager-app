@@ -4,7 +4,8 @@ Each league now has its own **Chat** tab:
 
 - **Messages** go only to people in that league. Each phone shows the latest 60 messages.
 - **@mentions:** type `@` or tap the **@** button to pick someone. That person is notified even if they muted the chat.
-- **Result reports:** a member taps **⚽**, picks the match and the score, and the league admins get a notification. An admin taps **Apply** to put the result in the table, or **Dismiss**. Members can't change results themselves.
+- **Result reports:** a member taps **⚽**, picks the match and the score. The league admins get a notification, and so do the players of the **other team** in that match ("Lions reported your match: Lions 3–1 Tigers"), even if they muted the chat. In their chat the report is marked **Your match**. An admin taps **Apply** to put the result in the table, or **Dismiss**. Members can't change results themselves.
+- **Wrong score?** Anyone except the reporter can tap **Wrong score?** on a report, give the correct score and/or say what's wrong. The dispute appears in the chat under the report ("⚠️ Disputed by …"), and the admins and the reporter are notified. An admin can **Apply** the corrected score, **Edit result** by hand, **Mark resolved** or **Dismiss**. When a report is disputed, its **Apply** confirmation warns about it.
 - **Delete:** tap your own message to delete it. Admins can delete any message. Everyone then sees "Message removed".
 - **Notifications:** each person chooses **All messages** or **Mentions only** per league. Message text is hidden on the lock screen. No notification is shown while you're looking at that chat. When you sign out, the phone stops getting notifications for that account.
 - **Unread badge:** the Chat tab shows how many new messages there are.

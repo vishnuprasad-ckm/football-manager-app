@@ -21,19 +21,33 @@ service cloud.firestore {
     function adminOf(lg) { return memberOf(lg) && lg.members[request.auth.uid].role == 'admin'; }
 
     // A new chat message: posted by the signed-in person, server time, limited size, known shape.
-    function validMessage(m) {
-      return m.keys().hasOnly(['uid', 'name', 'text', 'mentions', 'type', 'result', 'status', 'createdAt', 'deleted'])
+    //   text     an ordinary message
+    //   result   "I report this score" (an admin applies or dismisses it)
+    //   dispute  "that reported score is wrong": a reply to someone else's report in the same
+    //            league, about the same match, optionally with the score they say is right
+    function validResult(r) {
+      return r is map && r.keys().hasOnly(['fixtureId', 'homeGoals', 'awayGoals'])
+        && r.fixtureId is string && r.fixtureId.size() > 0 && r.fixtureId.size() <= 40
+        && r.homeGoals is int && r.homeGoals >= 0 && r.homeGoals <= 99
+        && r.awayGoals is int && r.awayGoals >= 0 && r.awayGoals <= 99;
+    }
+    function validDispute(m, rep) {
+      return rep.type == 'result' && rep.uid != request.auth.uid && rep.deleted == false
+        && (!('result' in m) || (validResult(m.result) && m.result.fixtureId == rep.result.fixtureId));
+    }
+    function validMessage(m, leagueId) {
+      return m.keys().hasOnly(['uid', 'name', 'text', 'mentions', 'type', 'result', 'status', 'createdAt', 'deleted', 'replyTo'])
         && m.uid == request.auth.uid && m.createdAt == request.time && m.deleted == false
         && m.name is string && m.name.size() > 0 && m.name.size() <= 50
         && m.text is string && m.text.size() <= 1000
         && m.mentions is list && m.mentions.size() <= 20
         && (m.type == 'text'
-              ? (m.text.size() > 0 && !('result' in m) && m.status == 'none')
-              : (m.type == 'result' && m.status == 'pending' && m.result is map
-                 && m.result.keys().hasOnly(['fixtureId', 'homeGoals', 'awayGoals'])
-                 && m.result.fixtureId is string && m.result.fixtureId.size() <= 40
-                 && m.result.homeGoals is int && m.result.homeGoals >= 0 && m.result.homeGoals <= 99
-                 && m.result.awayGoals is int && m.result.awayGoals >= 0 && m.result.awayGoals <= 99));
+              ? (m.text.size() > 0 && !('result' in m) && !('replyTo' in m) && m.status == 'none')
+          : (m.type == 'result'
+              ? (m.status == 'pending' && !('replyTo' in m) && validResult(m.result))
+              : (m.type == 'dispute' && m.status == 'pending'
+                 && m.replyTo is string && m.replyTo.matches('^[A-Za-z0-9]{1,40}$')
+                 && validDispute(m, get(/databases/$(database)/documents/leagues/$(leagueId)/messages/$(m.replyTo)).data))));
     }
 
     // League documents must keep their shape; sizes keep a single league under Firestore's 1 MiB limit.
@@ -77,7 +91,7 @@ service cloud.firestore {
       match /messages/{messageId} {
         function lg() { return get(/databases/$(database)/documents/leagues/$(leagueId)).data; }
         allow read: if isSuper() || memberOf(lg());
-        allow create: if (isSuper() || memberOf(lg())) && validMessage(request.resource.data);
+        allow create: if (isSuper() || memberOf(lg())) && validMessage(request.resource.data, leagueId);
         allow update: if (
             // admins: mark a result report applied / dismissed, or remove a message
             (isSuper() || adminOf(lg()))
