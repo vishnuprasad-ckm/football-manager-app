@@ -19,7 +19,7 @@ android {
         minSdk 26
         targetSdk 34
         versionCode 100 + buildNumber
-        versionName "2.1." + buildNumber
+        versionName "2.2." + buildNumber
     }
 
     signingConfigs {

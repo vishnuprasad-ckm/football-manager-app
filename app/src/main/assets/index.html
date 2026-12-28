@@ -88,7 +88,7 @@ nav.tabs button{border:0;background:none;padding:9px 0 10px;color:var(--muted);f
 nav.tabs button svg{width:22px;height:22px}
 nav.tabs button.on{color:var(--accent)}
 nav.tabs button{position:relative}
-.badge{position:absolute;top:4px;left:calc(50% + 6px);min-width:17px;height:17px;padding:0 4px;border-radius:9px;background:#ef4444;color:#fff;font-size:10.5px;font-weight:800;font-style:normal;line-height:17px;text-align:center}
+.tabs .badge{position:absolute;top:4px;left:calc(50% + 6px);min-width:17px;height:17px;padding:0 4px;border-radius:9px;background:#ef4444;color:#fff;font-size:10.5px;font-weight:800;font-style:normal;line-height:17px;text-align:center}
 .chatbar{margin:2px 0 8px}
 .chatlist{padding-bottom:76px}
 .daysep{text-align:center;margin:12px 0 8px}
@@ -163,6 +163,31 @@ body.auth{padding-bottom:24px}
 .spinner{width:34px;height:34px;border:3px solid var(--line);border-top-color:var(--accent);border-radius:50%;margin:30px auto 12px;animation:spin .8s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
 @media (prefers-reduced-motion:reduce){.spinner{animation:none}}
+.fmt{display:flex;align-items:center;gap:12px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;margin-bottom:8px;cursor:pointer}
+.fmt:has(input:checked){border-color:var(--accent);background:var(--card2)}
+.fmt input,.item input[type=checkbox]{width:20px;height:20px;flex:none;accent-color:var(--accent)}
+.fmt .ic{font-size:22px} .fmt b,.fmt .muted{display:block}
+.match.tbd{border:1px dashed #3d7a63;background:transparent;cursor:default}
+.tbl tr.q td:first-child{box-shadow:inset 3px 0 0 var(--accent)}
+.cup{flex:none;display:block}
+.champ{border:1px solid #e0a100;background:linear-gradient(135deg,#4a3b0c,#123f30 70%);cursor:pointer} .champ .name{font-size:20px;font-weight:800}
+.announce{position:relative;overflow:hidden;text-align:center;border:1px solid #e0a100;background:linear-gradient(160deg,#4a3b0c,#123f30 60%);border-radius:16px;padding:16px 14px;margin:12px 0;cursor:pointer;animation:annin .5s ease-out}
+.announce .ttl{font-size:12.5px;font-weight:700;color:#ffd54a} .announce .big{font-size:20px;font-weight:800;margin:4px 0;overflow-wrap:anywhere}
+.positions{text-align:left;margin:12px 0}
+.pos{display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:8px;overflow-wrap:anywhere} .pos>b{width:24px;text-align:center} .pos.me{background:#c6f43222}
+.cups{display:flex;justify-content:center;align-items:flex-end;gap:22px;margin:6px 0 12px} .cups>div{display:flex;flex-direction:column;align-items:center;flex:1;min-width:0;overflow-wrap:anywhere}
+.cups .cup{animation:cupin .8s cubic-bezier(.2,1.6,.4,1) both,sway 2.6s 1s ease-in-out infinite} .cups .second .cup{animation-delay:.5s,1.5s}
+.confetti{position:absolute;inset:0;overflow:hidden;pointer-events:none}
+.confetti i{position:absolute;top:-14px;width:7px;height:12px;border-radius:2px;opacity:.9;animation:fall 3s linear infinite}
+.celebrate{position:fixed;inset:0;z-index:60;display:grid;place-items:center;background:radial-gradient(circle at 50% 35%,#5a4a12,#081f17 65%);animation:fade .3s;overflow:auto}
+.celebrate .inner{position:relative;width:100%;max-width:420px;padding:24px 20px;text-align:center;overflow-wrap:anywhere}
+.celebrate .cup{margin:0 auto} .celebrate .gold{margin:16px 0 22px;animation:cupin .9s cubic-bezier(.2,1.6,.4,1) both} .celebrate .shine{animation:sway 2.6s 1s ease-in-out infinite}
+.celebrate .lead{color:#ffd54a;font-weight:700;margin-top:8px} .celebrate .who{font-size:32px;font-weight:800;line-height:1.15}
+.celebrate .silver{display:flex;width:fit-content;margin:0 auto;align-items:center;gap:12px;text-align:left;background:#ffffff14;border-radius:14px;padding:10px 18px;animation:annin .6s 1s both}
+.celebrate .fin{margin-top:12px} .celebrate .btn{margin-top:22px;min-width:140px}
+@keyframes annin{from{transform:translateY(24px);opacity:0}} @keyframes cupin{from{transform:scale(.2) rotate(-20deg);opacity:0}}
+@keyframes sway{0%,100%{transform:rotate(-4deg)}50%{transform:rotate(4deg) scale(1.05)}} @keyframes fall{to{transform:translateY(110vh) rotate(720deg)}}
+@media (prefers-reduced-motion:reduce){.confetti{display:none}.announce,.cups .cup,.celebrate,.celebrate *{animation:none!important}}
 </style>
 </head>
 <body>
