@@ -48,3 +48,13 @@ cloudflare/api-worker.js            – admin-only actions: logins, password res
 tools/build-firebase-sdk.sh         – rebuilds firebase-sdk.js from the official npm package
 .github/workflows/build-apk.yml     – cloud build that produces the APK
 ```
+
+## Tournament formats
+Choose one when you create a tournament, or change it later (Stats › Tournament format):
+- **League only:** the top of the table wins.
+- **League + final:** the top 2 play a final.
+- **League + semi-finals + final:** 1st v 2nd (winner to the final); 3rd v 4th (loser out); then the loser of 1st v 2nd plays the winner of 3rd v 4th for the other place in the final.
+
+Knockout matches are added after the last league match and never change league matches or results. They don't count for the table. The format is locked once a knockout match has been played. When the tournament is decided, the app posts the final positions and a trophy message in the chat.
+
+**Add from earlier tournaments** (Teams, Home or Stats) reuses teams, players and their existing logins.
